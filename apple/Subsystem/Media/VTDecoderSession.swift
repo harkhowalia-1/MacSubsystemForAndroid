@@ -345,6 +345,7 @@ final class VTDecoderSession: @unchecked Sendable {
     func flush() {
         let activeSession: VTDecompressionSession? = lock.withLock {
             flushGeneration &+= 1
+            lastCallbackStatus = noErr
             reorderQueue.removeAll(keepingCapacity: true)
             return invalidated ? nil : session
         }
@@ -352,6 +353,7 @@ final class VTDecoderSession: @unchecked Sendable {
         _ = VTDecompressionSessionFinishDelayedFrames(activeSession)
         _ = VTDecompressionSessionWaitForAsynchronousFrames(activeSession)
         lock.withLock {
+            lastCallbackStatus = noErr
             reorderQueue.removeAll(keepingCapacity: true)
         }
     }
@@ -592,9 +594,12 @@ final class VTDecoderSession: @unchecked Sendable {
 
         let callbackError: OSStatus = lock.withLock { lastCallbackStatus }
 
-        if decodeStatus != noErr {
+        if decodeStatus != noErr && decodeStatus != kVTVideoDecoderReferenceMissingErr {
             Self.logger.error("VTDecompressionSessionDecodeFrame failed: \(decodeStatus)")
             return VT_STATUS_ERR_DECODE
+        }
+        if decodeStatus == kVTVideoDecoderReferenceMissingErr {
+            Self.logger.debug("Skipping frame with missing reference (status=\(decodeStatus))")
         }
         if callbackError != noErr {
             Self.logger.error("VTDecompressionSession output callback failed: \(callbackError)")
@@ -672,14 +677,25 @@ final class VTDecoderSession: @unchecked Sendable {
         expectedGeneration: UInt64
     ) {
         let shouldDeliver: Bool = lock.withLock {
+            guard !invalidated && flushGeneration == expectedGeneration else {
+                return false
+            }
+            if status == kVTVideoDecoderReferenceMissingErr || flags.contains(.frameDropped) {
+                // Non-fatal: expected for leading RASL/B-frames after seeking or
+                // flushing to an open-GOP random-access keyframe (e.g., HEVC CRA).
+                return false
+            }
             if status != noErr {
                 lastCallbackStatus = status
                 return false
             }
-            return !invalidated && flushGeneration == expectedGeneration
+            return true
+        }
+        if status == kVTVideoDecoderReferenceMissingErr {
+            Self.logger.debug("Dropped open-GOP leading frame missing reference (pts=\(fallbackPtsUs))")
         }
         guard shouldDeliver else { return }
-        guard !flags.contains(.frameDropped), let pixelBuffer = imageBuffer else { return }
+        guard let pixelBuffer = imageBuffer else { return }
 
         let ptsUs: Int64
         if presentationTimeStamp.isValid && presentationTimeStamp.isNumeric {
