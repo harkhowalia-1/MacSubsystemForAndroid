@@ -71,17 +71,21 @@ class C2MasComponentStore : public C2ComponentStore {
 public:
     C2MasComponentStore()
         : mReflector(std::make_shared<C2ReflectorHelper>()) {
-        // Query macOS host VideoToolbox capabilities at boot so extended codecs
-        // (VP9/AV1) are only advertised when hardware decode is supported
-        // (e.g., AV1 is hidden on M1/M2 hosts and enabled on M3/M4+ hosts).
+        // Query macOS host VideoToolbox capabilities at boot so only codecs
+        // supported by the host are advertised (e.g., AV1 is hidden on M1/M2
+        // hosts and enabled on M3/M4+ hosts). If the host bridge is unavailable
+        // (e.g., ROM running under an older MAS app), register no c2.mas.*
+        // components so Android falls back seamlessly to c2.android.* software
+        // decoders instead of failing in apps without codec fallback.
         VTCapsAckPayload caps{};
-        caps.codec_mask = VT_CAP_AVC1 | VT_CAP_HVC1;
+        caps.codec_mask = 0;
         VTStatus st = mas::codec2::VTSocketClient::shared().queryCapabilities(&caps);
         if (st == VT_STATUS_OK) {
             ALOGI("Host VideoToolbox caps: mask=0x%02x max=%ux%u@%ufps",
                   caps.codec_mask, caps.max_width, caps.max_height, caps.max_fps);
         } else {
-            ALOGW("Host capability query failed (%d); advertising AVC/HEVC baseline only",
+            caps.codec_mask = 0;
+            ALOGW("Host VideoToolbox bridge unavailable (%d); registering no c2.mas.* decoders",
                   static_cast<int>(st));
         }
 
