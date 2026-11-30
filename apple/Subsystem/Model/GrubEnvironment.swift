@@ -46,6 +46,36 @@ enum GrubEnvironment {
     static func configure(_ disks: [URL]) throws {
         let wifi = hostHasBTI ? "none arm64.nobti" : ""
         try set(["android_insecure_adb": "1", "grub_timeout": "0", "android_wifi_impl": wifi], on: disks)
+        try markInitialABSlotSuccessful(on: disks)
+    }
+
+    /// LineageOS 24's A/B virtio images ship `grubenv_abootctrl` on `persist` with
+    /// `abootctrl_slot_a_is_successful=false` alongside a blank `vdb.qcow2` and
+    /// `checkpoint=block` in fstab. On first boot `vdc checkpoint needsCheckpoint`
+    /// returns true, `fs_mgr` wraps the blank `vdb` in `dm-bow` (`/dev/block/dm-59`)
+    /// which fails to open, preventing first-boot formatting/encryption of `/data`
+    /// and causing a boot loop until GRUB exhausts retries and falls back to empty
+    /// slot B. If neither slot has ever been marked successful yet, mark slot A
+    /// bootable and successful so first-boot `/data` initialization succeeds.
+    private static func markInitialABSlotSuccessful(on disks: [URL]) throws {
+        for disk in disks {
+            guard let partition = try persistPartition(of: disk),
+                  let file = try GrubEnvFile(disk: disk, partitionOffset: partition, fileName: "grubenv_abootctrl")
+            else { continue }
+            let text = String(decoding: file.contents, as: UTF8.self)
+            let alreadyVerified = text.contains("abootctrl_slot_a_is_successful=true\n")
+                || text.contains("abootctrl_slot_b_is_successful=true\n")
+            guard !alreadyVerified else { return }
+            guard let updated = file.contents(setting: [
+                "abootctrl_global_active_slot": "a",
+                "abootctrl_global_current_slot": "a",
+                "abootctrl_slot_a_is_bootable": "true",
+                "abootctrl_slot_a_is_successful": "true",
+                "abootctrl_slot_a_retry_count": "",
+            ]) else { return }
+            try file.write(updated)
+            return
+        }
     }
 
     /// The Mac's processor has Branch Target Identification (M2 and later).
@@ -88,14 +118,15 @@ enum GrubEnvironment {
         return nil
     }
 
-    /// `grubenv` in the root folder of a FAT32 file system.
+    /// A GRUB environment block file in the root folder of a FAT32 file system
+    /// (matched by FAT32 Long File Name or 8.3 short name, case-insensitively).
     private struct GrubEnvFile {
         let disk: URL
         /// Disk offsets and lengths of the file's clusters, in order.
         let extents: [(offset: UInt64, length: Int)]
         let contents: Data
 
-        init?(disk: URL, partitionOffset: UInt64) throws {
+        init?(disk: URL, partitionOffset: UInt64, fileName: String = "grubenv") throws {
             let boot = try read(disk, at: partitionOffset, count: 512)
             guard boot.count == 512, boot[510] == 0x55, boot[511] == 0xAA else { return nil }
             let bytesPerSector = UInt64(boot.uint16(at: 11))
@@ -121,15 +152,40 @@ enum GrubEnvironment {
             }
             func offset(of cluster: UInt32) -> UInt64 { dataStart + UInt64(cluster - 2) * clusterSize }
 
+            let target = fileName.lowercased()
             var found: (cluster: UInt32, size: Int)?
+            var lfnParts: [String] = []
             search: for cluster in chain(from: boot.uint32(at: 44)) {
                 let folder = try read(disk, at: offset(of: cluster), count: Int(clusterSize))
                 for start in stride(from: 0, to: folder.count - 31, by: 32) {
                     let entry = folder.subdata(in: start..<start + 32)
                     if entry[0] == 0 { break search }
+                    if entry[0] == 0xE5 {
+                        lfnParts.removeAll()
+                        continue
+                    }
                     let attributes = entry[11]
-                    guard entry[0] != 0xE5, attributes & 0x18 == 0,
-                          entry.prefix(11) == Data("GRUBENV    ".utf8) else { continue }
+                    if attributes == 0x0F {
+                        // VFAT Long File Name entry: 13 UTF-16LE characters split across 3 ranges.
+                        let offsets = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]
+                        var units: [UInt16] = []
+                        for off in offsets {
+                            let u = entry.uint16(at: off)
+                            if u == 0x0000 || u == 0xFFFF { break }
+                            units.append(u)
+                        }
+                        lfnParts.insert(String(decoding: units, as: UTF16.self), at: 0)
+                        continue
+                    }
+                    let longName = lfnParts.joined()
+                    lfnParts.removeAll()
+                    guard attributes & 0x18 == 0 else { continue }
+                    let base = String(decoding: entry.prefix(8), as: UTF8.self)
+                        .trimmingCharacters(in: .whitespaces)
+                    let ext = String(decoding: entry.subdata(in: 8..<11), as: UTF8.self)
+                        .trimmingCharacters(in: .whitespaces)
+                    let shortName = ext.isEmpty ? base : "\(base).\(ext)"
+                    guard longName.lowercased() == target || shortName.lowercased() == target else { continue }
                     let first = UInt32(entry.uint16(at: 20)) << 16 | UInt32(entry.uint16(at: 26))
                     found = (first, Int(entry.uint32(at: 28)))
                     break search
