@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!--
+     Mac Android Subsystem - VideoToolbox Hardware MediaCodec Declarations.
+
+     Included by /vendor/etc/media_codecs.xml. Declared without rank overrides
+     or software-only attributes so Android's MediaCodecList prioritizes
+     c2.mas.* ahead of c2.android.* software decoders (rank 0x100).
+
+     Licensed under the GNU General Public License v3 or later.
+-->
+<MediaCodecs>
+    <Decoders>
+        <MediaCodec name="c2.mas.avc.decoder" type="video/avc">
+            <Limit name="size" min="64x64" max="4096x2160" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="block-count" range="16-32400" />
+            <Limit name="blocks-per-second" range="1-2073600" />
+            <Limit name="bitrate" range="1-120000000" />
+            <Limit name="frame-rate" range="1-120" />
+            <Limit name="concurrent-instances" max="16" />
+            <Feature name="adaptive-playback" />
+            <Limit name="measured-frame-rate-320x240" range="240-480" />
+            <Limit name="measured-frame-rate-720x480" range="180-360" />
+            <Limit name="measured-frame-rate-1280x720" range="120-240" />
+            <Limit name="measured-frame-rate-1920x1080" range="60-180" />
+            <Limit name="measured-frame-rate-3840x2160" range="60-120" />
+        </MediaCodec>
+
+        <MediaCodec name="c2.mas.hevc.decoder" type="video/hevc">
+            <Limit name="size" min="64x64" max="4096x2160" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="block-count" range="16-32400" />
+            <Limit name="blocks-per-second" range="1-2073600" />
+            <Limit name="bitrate" range="1-120000000" />
+            <Limit name="frame-rate" range="1-120" />
+            <Limit name="concurrent-instances" max="16" />
+            <Feature name="adaptive-playback" />
+            <Limit name="measured-frame-rate-352x288" range="240-480" />
+            <Limit name="measured-frame-rate-720x480" range="180-360" />
+            <Limit name="measured-frame-rate-1280x720" range="120-240" />
+            <Limit name="measured-frame-rate-1920x1080" range="60-180" />
+            <Limit name="measured-frame-rate-3840x2160" range="60-120" />
+        </MediaCodec>
+
+        <MediaCodec name="c2.mas.vp9.decoder" type="video/x-vnd.on2.vp9">
+            <Limit name="size" min="64x64" max="4096x2160" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="block-count" range="16-32400" />
+            <Limit name="blocks-per-second" range="1-2073600" />
+            <Limit name="bitrate" range="1-120000000" />
+            <Limit name="frame-rate" range="1-120" />
+            <Limit name="concurrent-instances" max="16" />
+            <Feature name="adaptive-playback" />
+            <Limit name="measured-frame-rate-1280x720" range="120-240" />
+            <Limit name="measured-frame-rate-1920x1080" range="60-180" />
+            <Limit name="measured-frame-rate-3840x2160" range="60-120" />
+        </MediaCodec>
+
+        <MediaCodec name="c2.mas.av1.decoder" type="video/av01">
+            <Limit name="size" min="64x64" max="4096x2160" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="block-count" range="16-32400" />
+            <Limit name="blocks-per-second" range="1-2073600" />
+            <Limit name="bitrate" range="1-120000000" />
+            <Limit name="frame-rate" range="1-120" />
+            <Limit name="concurrent-instances" max="16" />
+            <Feature name="adaptive-playback" />
+            <Limit name="measured-frame-rate-1280x720" range="120-240" />
+            <Limit name="measured-frame-rate-1920x1080" range="60-180" />
+            <Limit name="measured-frame-rate-3840x2160" range="60-120" />
+        </MediaCodec>
+    </Decoders>
+</MediaCodecs>

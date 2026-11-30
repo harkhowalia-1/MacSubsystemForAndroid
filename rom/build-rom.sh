@@ -22,6 +22,7 @@
 set -euo pipefail
 
 OUT_DIR="$(mkdir -p "${1:-$PWD/out}" && cd "${1:-$PWD/out}" && pwd)"
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BRANCH="${LINEAGE_BRANCH:-lineage-24.0}"
 VARIANT="${BUILD_VARIANT:-userdebug}"
 TARGET="virtio_arm64only"
@@ -61,10 +62,36 @@ repo sync -c --prune --force-sync --no-tags --retry-fetches=8 -j"$(nproc)"
 # sets ro.adb.secure=0 when WITH_ADB_INSECURE is defined.
 export WITH_ADB_INSECURE=true
 
+# Stage MAS VideoToolbox transport & Codec2 HAL vendor overlay into the ROM tree.
+MAS_VENDOR_DST="${WORKDIR}/android/vendor/mas/codec2"
+mkdir -p "${MAS_VENDOR_DST}/include"
+rsync -a --delete --exclude 'include/' "${REPO_ROOT}/rom/vendor/mas/codec2/" "${MAS_VENDOR_DST}/"
+cp -f "${REPO_ROOT}/core/protocol/vt_protocol.h" "${MAS_VENDOR_DST}/include/vt_protocol.h"
+chmod +x "${MAS_VENDOR_DST}/init.mas.vt-ports.sh"
+
+# LineageOS envsetup.sh / breakfast reference optional unset vars, so relax -u here.
+# Run breakfast first so roomservice fetches device/*/${TARGET} on a clean sync.
+set +u
 # shellcheck disable=SC1091
 source build/envsetup.sh
 breakfast "${TARGET}" "${VARIANT}"
+set -u
+
+# Wire vendor/mas/codec2/mas_vt.mk into the virtio_arm64only product makefile idempotently.
+VIRTIO_PRODUCT_MK="$(find "${WORKDIR}/android/device" -maxdepth 4 -name "lineage_${TARGET}.mk" 2>/dev/null | head -1 || true)"
+if [ -z "${VIRTIO_PRODUCT_MK}" ]; then
+    echo "error: could not locate lineage_${TARGET}.mk under ${WORKDIR}/android/device after breakfast" >&2
+    exit 1
+fi
+if ! grep -q "vendor/mas/codec2/mas_vt.mk" "${VIRTIO_PRODUCT_MK}"; then
+    printf '\n# Mac Android Subsystem VideoToolbox hardware video bridge\n$(call inherit-product, vendor/mas/codec2/mas_vt.mk)\n' >> "${VIRTIO_PRODUCT_MK}"
+fi
+
+# Re-run lunch/breakfast so Soong/Kati picks up the newly added vendor/mas/codec2/mas_vt.mk.
+set +u
+breakfast "${TARGET}" "${VARIANT}"
 m vm-utm-zip
+set -u
 
 ZIP="$(ls out/target/product/${TARGET}/VirtualMachine/UTM/UTM-VM-lineage-*.zip | head -1)"
 cp "${ZIP}" "${OUT_DIR}/"

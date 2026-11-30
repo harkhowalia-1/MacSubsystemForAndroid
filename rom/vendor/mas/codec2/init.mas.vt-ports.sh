@@ -1,0 +1,29 @@
+#!/vendor/bin/sh
+# Mac Android Subsystem - populate /dev/virtio-ports/<port-name> symlinks from
+# /sys/class/virtio-ports/vport*p*/name and ensure mediacodec access permissions.
+
+if [ ! -d /dev/virtio-ports ]; then
+    mkdir -p /dev/virtio-ports
+    chmod 0755 /dev/virtio-ports
+fi
+
+for sys_port in /sys/class/virtio-ports/vport*p*; do
+    [ -e "${sys_port}/name" ] || continue
+    port_name="$(cat "${sys_port}/name" 2>/dev/null)"
+    [ -n "${port_name}" ] || continue
+    dev_name="$(basename "${sys_port}")"
+    dev_node="/dev/${dev_name}"
+    if [ -c "${dev_node}" ]; then
+        if [ "${port_name}" = "com.mas.videotoolbox" ]; then
+            chown mediacodec:system "${dev_node}"
+            chmod 0660 "${dev_node}"
+        fi
+        rm -f "/dev/virtio-ports/${port_name}"
+        ln -s "${dev_node}" "/dev/virtio-ports/${port_name}"
+    fi
+done
+
+if [ -b /dev/block/pmem0 ]; then
+    chown mediacodec:system /dev/block/pmem0
+    chmod 0660 /dev/block/pmem0
+fi
