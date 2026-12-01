@@ -15,9 +15,11 @@
 
 #include "mas_display_protocol.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -41,12 +43,17 @@ public:
     DisplayShmWriter(const DisplayShmWriter&) = delete;
     DisplayShmWriter& operator=(const DisplayShmWriter&) = delete;
 
-    /// Maps an explicit POSIX file (for macOS tests) or discovers `/dev/block/pmem0..3`
-    /// matching `MAS_DISP_SHM_MAGIC`.
+    /// Maps an explicit POSIX file (for macOS tests), Linux Device DAX (`/dev/dax0.0..3.0`
+    /// zero-copy `MAP_SHARED` mmap), or falls back to `/dev/block/pmem0..3` `O_DIRECT`.
     bool open(const std::string& explicit_path = {}) {
         close();
         if (!explicit_path.empty()) {
             return openMmapFile(explicit_path);
+        }
+        for (int idx = 0; idx < 4; ++idx) {
+            if (openDax(idx)) {
+                return true;
+            }
         }
 #ifdef O_DIRECT
         for (int idx = 0; idx < 4; ++idx) {
@@ -64,6 +71,7 @@ public:
             ::munmap(base_, mapped_size_);
             base_ = nullptr;
             mapped_size_ = 0;
+            base_offset_ = 0;
         }
         if (pmem_fd_ >= 0) {
             ::close(pmem_fd_);
@@ -82,6 +90,9 @@ public:
     }
 
     bool isOpen() const { return base_ != nullptr || pmem_fd_ >= 0; }
+    bool isMmap() const { return base_ != nullptr; }
+    bool isDaxMmap() const { return base_ != nullptr && base_offset_ > 0; }
+    size_t baseOffset() const { return base_offset_; }
     uint32_t slotCount() const { return header_.slot_count; }
     uint32_t slotSize() const { return header_.slot_size; }
 
@@ -143,7 +154,11 @@ public:
         if (dst_offset + byte_count > header_.region_size) return false;
 
         if (base_) {
-            std::memcpy(base_ + dst_offset, src, byte_count);
+            if (dst_offset < base_offset_) return false;
+            const size_t rel_off = dst_offset - base_offset_;
+            if (rel_off + byte_count > mapped_size_) return false;
+            std::memcpy(base_ + rel_off, src, byte_count);
+            std::atomic_thread_fence(std::memory_order_release);
             return true;
         }
 
@@ -233,7 +248,12 @@ private:
 
         MASDisplayShmHeader hdr{};
         std::memcpy(&hdr, ptr, sizeof(hdr));
-        if (!validateHeader(hdr, map_len)) {
+        size_t base_off = 0;
+        if (hdr.magic == MAS_DISP_SHM_MAGIC && hdr.version == MAS_DISP_SHM_VERSION &&
+            hdr.region_size > map_len) {
+            base_off = static_cast<size_t>(hdr.region_size) - map_len;
+        }
+        if (!validateHeader(hdr, map_len + base_off) || hdr.slot_offset < base_off) {
             ::munmap(ptr, map_len);
             return false;
         }
@@ -241,6 +261,58 @@ private:
         std::lock_guard<std::mutex> lock(ring_mutex_);
         base_ = static_cast<uint8_t*>(ptr);
         mapped_size_ = map_len;
+        base_offset_ = base_off;
+        initRingLocked(hdr);
+        return true;
+    }
+
+    static size_t readDaxDeviceSize(int idx) {
+        const std::string candidates[2] = {
+            "/sys/bus/dax/devices/dax" + std::to_string(idx) + ".0/size",
+            "/sys/class/dax/dax" + std::to_string(idx) + ".0/size",
+        };
+        for (const auto& path : candidates) {
+            FILE* f = std::fopen(path.c_str(), "r");
+            if (!f) continue;
+            unsigned long long sz = 0;
+            const bool ok = (std::fscanf(f, "%llu", &sz) == 1);
+            std::fclose(f);
+            if (ok && sz >= sizeof(MASDisplayShmHeader)) {
+                return static_cast<size_t>(sz);
+            }
+        }
+        return 0;
+    }
+
+    bool openDax(int idx) {
+        const size_t dax_size = readDaxDeviceSize(idx);
+        if (dax_size < sizeof(MASDisplayShmHeader)) return false;
+
+        const std::string dev_path = "/dev/dax" + std::to_string(idx) + ".0";
+        int fd = ::open(dev_path.c_str(), O_RDWR | O_CLOEXEC);
+        if (fd < 0) return false;
+
+        void* ptr = ::mmap(nullptr, dax_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        ::close(fd);
+        if (ptr == MAP_FAILED || !ptr) return false;
+
+        MASDisplayShmHeader hdr{};
+        std::memcpy(&hdr, ptr, sizeof(hdr));
+        if (hdr.magic != MAS_DISP_SHM_MAGIC || hdr.version != MAS_DISP_SHM_VERSION ||
+            hdr.region_size < dax_size) {
+            ::munmap(ptr, dax_size);
+            return false;
+        }
+        const size_t base_off = static_cast<size_t>(hdr.region_size) - dax_size;
+        if (hdr.slot_offset < base_off || !validateHeader(hdr, static_cast<size_t>(hdr.region_size))) {
+            ::munmap(ptr, dax_size);
+            return false;
+        }
+
+        std::lock_guard<std::mutex> lock(ring_mutex_);
+        base_ = static_cast<uint8_t*>(ptr);
+        mapped_size_ = dax_size;
+        base_offset_ = base_off;
         initRingLocked(hdr);
         return true;
     }
@@ -277,6 +349,7 @@ private:
 
     uint8_t* base_ = nullptr;
     size_t mapped_size_ = 0;
+    size_t base_offset_ = 0;
     int pmem_fd_ = -1;
     MASDisplayShmHeader header_{};
 

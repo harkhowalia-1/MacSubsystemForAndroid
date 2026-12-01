@@ -2,13 +2,13 @@
 # virtio-serial ports (Android's ueventd sets permissions on /dev/vportXpY
 # but does not run desktop udev rules to create persistent /dev/virtio-ports symlinks).
 
-on early-boot
+on post-fs
     mkdir /dev/virtio-ports 0755 root system
-    start vendor.mas.vt-ports
+    exec_start vendor.mas.vt-ports
 
 service vendor.mas.vt-ports /vendor/bin/init.mas.vt-ports.sh
-    class main
     user root
     group system mediacodec
     oneshot
+    disabled
     seclabel u:r:vendor_mas_vt_init:s0

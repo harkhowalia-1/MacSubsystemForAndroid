@@ -175,7 +175,8 @@ final class MASDisplayShmPool: @unchecked Sendable {
     }
 
     private func writeHeader(to ptr: UnsafeMutableRawPointer) {
-        memset(ptr, 0, MASDisplayConstants.shmHeaderSize)
+        let clearBytes = slotOffset >= 8192 ? 8192 : MASDisplayConstants.shmHeaderSize
+        memset(ptr, 0, clearBytes)
         var hdr = Data(capacity: MASDisplayConstants.shmHeaderSize)
         hdr.masAppendLE(MASDisplayConstants.shmMagic)
         hdr.masAppendLE(MASDisplayConstants.shmVersion)
@@ -189,6 +190,14 @@ final class MASDisplayShmPool: @unchecked Sendable {
         }
         hdr.withUnsafeBytes { raw in
             memcpy(ptr, raw.baseAddress!, MASDisplayConstants.shmHeaderSize)
+            // Mirror header at 2 MiB so Linux devdax (/dev/dax*, align=2M, dataoff=2M)
+            // sees MASDisplayShmHeader directly at mmap offset 0 while nd_pfn_sb sits
+            // harmlessly in the 4 KiB..8 KiB padding region.
+            let daxOff = MASDisplayConstants.shmDaxHeaderOffset
+            if slotOffset >= daxOff + MASDisplayConstants.shmHeaderSize &&
+                daxOff + MASDisplayConstants.shmHeaderSize <= regionSize {
+                memcpy(ptr.advanced(by: daxOff), raw.baseAddress!, MASDisplayConstants.shmHeaderSize)
+            }
         }
     }
 }

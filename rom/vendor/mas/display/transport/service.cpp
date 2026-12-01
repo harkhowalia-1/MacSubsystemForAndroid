@@ -82,7 +82,7 @@ public:
         std::lock_guard<std::mutex> lock(cb_mutex_);
         callback_ = callback;
         ALOGI("mas-windowd registered callback (shm=%s, host_connected=%s)",
-              transport_.hasShm() ? "on" : "off",
+              transport_.shmModeName(),
               transport_.isConnected() ? "yes" : "no");
         return ndk::ScopedAStatus::ok();
     }

@@ -87,7 +87,10 @@ final class VTSharedMemoryPool: @unchecked Sendable {
         slotSize: Int = VTSharedMemoryPool.defaultSlotSize,
         encodeSlotCount: Int? = nil
     ) throws {
-        let headerOffset = Int(VT_SHM_HEADER_SIZE)
+        let daxDataOffset = Int(VT_SHM_DAX_DATA_OFFSET)
+        let headerOffset = (daxDataOffset + slotCount * slotSize <= regionSize)
+            ? daxDataOffset
+            : Int(VT_SHM_HEADER_SIZE)
         let encCount = encodeSlotCount ?? (slotCount >= 8 ? VTSharedMemoryPool.defaultEncodeSlotCount : 0)
         guard slotCount > 0, slotSize > 0, encCount >= 0, encCount < slotCount,
               headerOffset + slotCount * slotSize <= regionSize else {
@@ -310,7 +313,8 @@ final class VTSharedMemoryPool: @unchecked Sendable {
     }
 
     private func writeHeader(to base: UnsafeMutableRawPointer) {
-        memset(base, 0, Int(VT_SHM_HEADER_SIZE))
+        let clearBytes = dataOffset >= 8192 ? 8192 : Int(VT_SHM_HEADER_SIZE)
+        memset(base, 0, clearBytes)
         var header = VTShmRegionHeader()
         header.magic = VT_SHM_MAGIC.littleEndian
         header.version = VT_SHM_VERSION.littleEndian
@@ -322,6 +326,13 @@ final class VTSharedMemoryPool: @unchecked Sendable {
         header.encode_slot_count = UInt32(encodeSlotCount).littleEndian
         Swift.withUnsafeBytes(of: &header) { raw in
             base.copyMemory(from: raw.baseAddress!, byteCount: raw.count)
+            // Mirror header at 2 MiB so Linux devdax (/dev/dax*, align=2M, dataoff=2M)
+            // sees VTShmRegionHeader directly at mmap offset 0 while nd_pfn_sb sits
+            // harmlessly at 4 KiB..8 KiB.
+            let daxOff = Int(VT_SHM_DAX_HEADER_OFFSET)
+            if dataOffset >= daxOff + raw.count && daxOff + raw.count <= regionSize {
+                base.advanced(by: daxOff).copyMemory(from: raw.baseAddress!, byteCount: raw.count)
+            }
         }
     }
 }

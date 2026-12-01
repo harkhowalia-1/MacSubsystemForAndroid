@@ -33,18 +33,21 @@ extern "C" {
 #define MAS_DISP_MAX_HEIGHT          2160u
 
 /*
- * NVDIMM Shared-Memory Layout (`display_shm.bin` -> /dev/block/pmem*):
- *   Offset 0 .. 4 MiB - 1      : MASDisplayShmHeader (64 B) + reserved
+ * NVDIMM Shared-Memory Layout (`display_shm.bin` -> /dev/dax* or /dev/block/pmem*):
+ *   Offset 0 .. 63             : Primary MASDisplayShmHeader (pmem* & host reader)
+ *   Offset 4 KiB .. 8 KiB - 1  : Reserved for Linux nd_dax nd_pfn_sb metadata
+ *   Offset 2 MiB .. 2 MiB + 63 : Mirror MASDisplayShmHeader (/dev/dax* offset 0)
  *   Offset 4 MiB + i * 36 MiB  : Slot i raw pixel buffer (i = 0 .. 6)
  *   Total                      : 4 + 7 * 36 = 256 MiB (268,435,456 bytes)
  *
  * Each 36 MiB slot fits a full 4K (4096x2160x4 = 35,389,440 B) RGBA_8888 frame
- * with 4096-byte alignment for O_DIRECT pwrite() and Apple Silicon Metal
- * zero-copy `makeBuffer(bytesNoCopy:)`.
+ * with 2 MiB hugepage alignment for Linux Device DAX (`MAP_SHARED` zero-copy mmap)
+ * and Apple Silicon Metal zero-copy `makeBuffer(bytesNoCopy:)`.
  */
-#define MAS_DISP_SHM_MAGIC           0x4D415344u /* 'MASD' */
-#define MAS_DISP_SHM_VERSION         1u
-#define MAS_DISP_SHM_REGION_SIZE     (256u * 1024u * 1024u) /* 256 MiB */
+#define MAS_DISP_SHM_MAGIC             0x4D415344u /* 'MASD' */
+#define MAS_DISP_SHM_VERSION           1u
+#define MAS_DISP_SHM_DAX_HEADER_OFFSET (2u * 1024u * 1024u)   /*   2 MiB */
+#define MAS_DISP_SHM_REGION_SIZE       (256u * 1024u * 1024u) /* 256 MiB */
 #define MAS_DISP_SHM_SLOT_OFFSET     (4u * 1024u * 1024u)   /*   4 MiB */
 #define MAS_DISP_SHM_SLOT_SIZE       (36u * 1024u * 1024u)  /*  36 MiB */
 #define MAS_DISP_SHM_SLOT_COUNT      7u

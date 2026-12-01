@@ -20,6 +20,7 @@
 
 #include "vt_protocol.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -42,8 +43,9 @@ public:
     VTShmMapper(const VTShmMapper&) = delete;
     VTShmMapper& operator=(const VTShmMapper&) = delete;
 
-    /// Maps either an explicit file path (if non-empty) or discovers QEMU's
-    /// `ivshmem-plain` PCI BAR 2 (`1af4:1110`) or NVDIMM `/dev/block/pmem0`.
+    /// Maps an explicit POSIX file (if non-empty), QEMU `ivshmem-plain` PCI BAR 2,
+    /// Linux Device DAX (`/dev/dax0.0..3.0` zero-copy `MAP_SHARED` mmap), or falls
+    /// back to NVDIMM `/dev/block/pmem0..3` `O_DIRECT`.
     bool map(const std::string& explicit_path = {}) {
         unmap();
         if (!explicit_path.empty()) {
@@ -52,6 +54,11 @@ public:
         std::string ivshmem = discoverIvshmemBar2();
         if (!ivshmem.empty() && mapMmapFile(ivshmem)) {
             return true;
+        }
+        for (int idx = 0; idx < 4; ++idx) {
+            if (openDax(idx)) {
+                return true;
+            }
         }
 #ifdef O_DIRECT
         for (int idx = 0; idx < 4; ++idx) {
@@ -69,6 +76,7 @@ public:
             ::munmap(const_cast<uint8_t*>(base_), mapped_size_);
             base_ = nullptr;
             mapped_size_ = 0;
+            base_offset_ = 0;
         }
         if (pmem_fd_ >= 0) {
             ::close(pmem_fd_);
@@ -91,6 +99,8 @@ public:
     bool isMapped() const { return base_ != nullptr || pmem_fd_ >= 0; }
     bool isWritable() const { return writable_; }
     bool isPmemDirect() const { return pmem_fd_ >= 0; }
+    bool isDaxMmap() const { return base_ != nullptr && base_offset_ > 0; }
+    size_t baseOffset() const { return base_offset_; }
     const VTShmRegionHeader& header() const { return header_; }
     uint32_t encodeSlotStart() const { return header_.encode_slot_start; }
     uint32_t encodeSlotCount() const { return header_.encode_slot_count; }
@@ -101,21 +111,23 @@ public:
     }
 
     /// Returns a direct read-only pointer into the mmap'd shared memory slot
-    /// (ivshmem / POSIX file mode).
+    /// (DAX / ivshmem / POSIX file mode).
     const uint8_t* slotPointer(uint32_t byte_offset, uint32_t byte_length) const {
         if (!base_ || byte_length == 0) return nullptr;
-        if (byte_offset < header_.data_offset) return nullptr;
+        if (byte_offset < header_.data_offset || byte_offset < base_offset_) return nullptr;
         if (static_cast<uint64_t>(byte_offset) + byte_length > header_.region_size) {
             return nullptr;
         }
-        return base_ + byte_offset;
+        const size_t rel_off = static_cast<size_t>(byte_offset) - base_offset_;
+        if (rel_off + byte_length > mapped_size_) return nullptr;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return base_ + rel_off;
     }
 
     /// Reads/returns a bounds-checked read-only pointer to slot payload data.
-    /// In mmap mode this is zero-copy; in NVDIMM `/dev/block/pmem0` O_DIRECT mode
-    /// it performs a single page-aligned `pread()` straight from host-shared RAM
-    /// into a reusable 4096-aligned buffer (~2.9 GB/s).
-    /// Note: The returned pointer remains valid until the next `readSlot()` or `unmap()`.
+    /// In DAX/ivshmem mmap mode this is zero-copy; in NVDIMM `/dev/block/pmem*`
+    /// O_DIRECT fallback mode it performs a page-aligned `pread()` into a reusable
+    /// 4096-aligned scratch buffer.
     const uint8_t* readSlot(uint32_t byte_offset, uint32_t byte_length) {
         if (byte_length == 0) return nullptr;
         if (byte_offset < header_.data_offset) return nullptr;
@@ -123,7 +135,11 @@ public:
             return nullptr;
         }
         if (base_) {
-            return base_ + byte_offset;
+            if (byte_offset < base_offset_) return nullptr;
+            const size_t rel_off = static_cast<size_t>(byte_offset) - base_offset_;
+            if (rel_off + byte_length > mapped_size_) return nullptr;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            return base_ + rel_off;
         }
         if (pmem_fd_ < 0) return nullptr;
 
@@ -179,7 +195,11 @@ public:
         const uint32_t byte_offset = static_cast<uint32_t>(off64);
 
         if (base_) {
-            std::memcpy(const_cast<uint8_t*>(base_) + byte_offset, data, byte_length);
+            if (byte_offset < base_offset_) return false;
+            const size_t rel_off = static_cast<size_t>(byte_offset) - base_offset_;
+            if (rel_off + byte_length > mapped_size_) return false;
+            std::memcpy(const_cast<uint8_t*>(base_) + rel_off, data, byte_length);
+            std::atomic_thread_fence(std::memory_order_release);
             if (out_offset) *out_offset = byte_offset;
             return true;
         }
@@ -263,13 +283,77 @@ private:
 
         VTShmRegionHeader hdr{};
         std::memcpy(&hdr, ptr, sizeof(hdr));
-        if (!validateHeader(hdr, map_size)) {
+        size_t base_off = 0;
+        if (hdr.magic == VT_SHM_MAGIC && hdr.version == VT_SHM_VERSION && hdr.region_size > map_size) {
+            base_off = static_cast<size_t>(hdr.region_size) - map_size;
+        }
+        if (!validateHeader(hdr, map_size + base_off) || hdr.data_offset < base_off) {
             ::munmap(ptr, map_size);
             return false;
         }
 
         base_ = static_cast<const uint8_t*>(ptr);
         mapped_size_ = map_size;
+        base_offset_ = base_off;
+        writable_ = rw;
+        header_ = hdr;
+        return true;
+    }
+
+    static size_t readDaxDeviceSize(int idx) {
+        const std::string candidates[2] = {
+            "/sys/bus/dax/devices/dax" + std::to_string(idx) + ".0/size",
+            "/sys/class/dax/dax" + std::to_string(idx) + ".0/size",
+        };
+        for (const auto& path : candidates) {
+            FILE* f = std::fopen(path.c_str(), "r");
+            if (!f) continue;
+            unsigned long long sz = 0;
+            const bool ok = (std::fscanf(f, "%llu", &sz) == 1);
+            std::fclose(f);
+            if (ok && sz >= VT_SHM_REGION_HEADER_SIZE) {
+                return static_cast<size_t>(sz);
+            }
+        }
+        return 0;
+    }
+
+    bool openDax(int idx) {
+        const size_t dax_size = readDaxDeviceSize(idx);
+        if (dax_size < VT_SHM_REGION_HEADER_SIZE) return false;
+
+        const std::string dev_path = "/dev/dax" + std::to_string(idx) + ".0";
+        bool rw = true;
+        int fd = ::open(dev_path.c_str(), O_RDWR | O_CLOEXEC);
+        if (fd < 0) {
+            rw = false;
+            fd = ::open(dev_path.c_str(), O_RDONLY | O_CLOEXEC);
+        }
+        if (fd < 0) return false;
+
+        void* ptr = ::mmap(nullptr, dax_size, rw ? (PROT_READ | PROT_WRITE) : PROT_READ, MAP_SHARED, fd, 0);
+        if ((ptr == MAP_FAILED || !ptr) && rw) {
+            rw = false;
+            ptr = ::mmap(nullptr, dax_size, PROT_READ, MAP_SHARED, fd, 0);
+        }
+        ::close(fd);
+        if (ptr == MAP_FAILED || !ptr) return false;
+
+        VTShmRegionHeader hdr{};
+        std::memcpy(&hdr, ptr, sizeof(hdr));
+        if (hdr.magic != VT_SHM_MAGIC || hdr.version != VT_SHM_VERSION || hdr.region_size < dax_size) {
+            ::munmap(ptr, dax_size);
+            return false;
+        }
+        const size_t base_off = static_cast<size_t>(hdr.region_size) - dax_size;
+        if (hdr.data_offset < base_off || !validateHeader(hdr, static_cast<size_t>(hdr.region_size))) {
+            ::munmap(ptr, dax_size);
+            return false;
+        }
+
+        base_ = static_cast<const uint8_t*>(ptr);
+        mapped_size_ = dax_size;
+        base_offset_ = base_off;
         writable_ = rw;
         header_ = hdr;
         return true;
@@ -354,6 +438,7 @@ private:
 
     const uint8_t* base_ = nullptr;
     size_t mapped_size_ = 0;
+    size_t base_offset_ = 0;
     int pmem_fd_ = -1;
     bool writable_ = false;
     uint8_t* pmem_scratch_ = nullptr;

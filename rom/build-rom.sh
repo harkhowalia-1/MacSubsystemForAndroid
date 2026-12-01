@@ -92,6 +92,12 @@ if ! grep -q "vendor/mas/codec2/mas_vt.mk" "${VIRTIO_PRODUCT_MK}"; then
     printf '\n# Mac Android Subsystem VideoToolbox hardware video bridge\n$(call inherit-product, vendor/mas/codec2/mas_vt.mk)\n' >> "${VIRTIO_PRODUCT_MK}"
 fi
 
+# Wire Device DAX kernel config fragment into BoardConfig.mk for zero-copy /dev/dax* mmap.
+VIRTIO_BOARD_MK="$(dirname "${VIRTIO_PRODUCT_MK}")/BoardConfig.mk"
+if [ -f "${VIRTIO_BOARD_MK}" ] && ! grep -q "vendor/mas/codec2/mas_dax.config" "${VIRTIO_BOARD_MK}"; then
+    printf '\n# Mac Android Subsystem Device DAX (/dev/dax*) zero-copy NVDIMM mmap\nTARGET_KERNEL_CONFIG_EXT += vendor/mas/codec2/mas_dax.config\n' >> "${VIRTIO_BOARD_MK}"
+fi
+
 # Re-run lunch/breakfast so Soong/Kati picks up the newly added vendor/mas/codec2/mas_vt.mk.
 set +u
 breakfast "${TARGET}" "${VARIANT}"

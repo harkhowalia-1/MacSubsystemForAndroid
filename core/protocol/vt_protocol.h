@@ -194,6 +194,8 @@ typedef struct __attribute__((packed)) VTEncodeConfigPayload {
 #define VT_SHM_MAGIC               ((uint32_t)0x4D415353u) /* "MASS" */
 #define VT_SHM_VERSION             ((uint32_t)0x0001u)
 #define VT_SHM_HEADER_SIZE         ((uint32_t)4096u)
+#define VT_SHM_DAX_HEADER_OFFSET   ((uint32_t)0x00200000u) /* 2 MiB mirror header for /dev/dax* (align=2M) */
+#define VT_SHM_DAX_DATA_OFFSET     ((uint32_t)0x00400000u) /* 4 MiB hugepage-aligned slot 0 offset */
 #define VT_SHM_DEFAULT_SLOTS       ((uint32_t)16u)
 #define VT_SHM_DEFAULT_ENC_SLOTS   ((uint32_t)4u)          /* Top 4 slots reserved for guest->host encode input */
 #define VT_SHM_DEFAULT_SLOT_SIZE   ((uint32_t)15728640u)   /* 15 MiB (fits 4K NV12 with stride alignment) */

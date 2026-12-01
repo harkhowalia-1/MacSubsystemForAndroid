@@ -11,9 +11,10 @@ init_daemon_domain(vendor_mas_media_c2)
 hal_server_domain(vendor_mas_media_c2, hal_codec2)
 
 # Grant vendor_mas_media_c2 read/write access to /dev/vport*, /dev/virtio-ports/*,
-# and read/write O_DIRECT access to NVDIMM /dev/block/pmem* shared memory (decode + encode rings).
+# Device DAX /dev/dax* (MAP_SHARED zero-copy mmap), and fallback O_DIRECT access
+# to NVDIMM /dev/block/pmem* shared memory (decode + encode rings).
 # Note: device/virt/virt-common labels /dev/block/pmem1 as hal_graphics_composer_pmem_device.
-allow vendor_mas_media_c2 mas_vt_device:chr_file rw_file_perms;
+allow vendor_mas_media_c2 mas_vt_device:chr_file { rw_file_perms map };
 allow vendor_mas_media_c2 mas_vt_device:blk_file rw_file_perms;
 allow vendor_mas_media_c2 hal_graphics_composer_pmem_device:blk_file rw_file_perms;
 allow vendor_mas_media_c2 mas_vt_device:dir r_dir_perms;
@@ -21,6 +22,7 @@ allow vendor_mas_media_c2 mas_vt_device:lnk_file read;
 allow vendor_mas_media_c2 block_device:dir search;
 allow vendor_mas_media_c2 sysfs:dir r_dir_perms;
 allow vendor_mas_media_c2 sysfs:file { r_file_perms map };
+allow vendor_mas_media_c2 sysfs:lnk_file read;
 allow vendor_mas_media_c2 sysfs_gpu:dir r_dir_perms;
 allow vendor_mas_media_c2 sysfs_gpu:file r_file_perms;
 
@@ -40,7 +42,8 @@ init_daemon_domain(vendor_mas_vt_init)
 allow vendor_mas_vt_init vendor_shell_exec:file rx_file_perms;
 allow vendor_mas_vt_init vendor_toolbox_exec:file rx_file_perms;
 allow vendor_mas_vt_init sysfs:dir r_dir_perms;
-allow vendor_mas_vt_init sysfs:file r_file_perms;
+allow vendor_mas_vt_init sysfs:file rw_file_perms;
+allow vendor_mas_vt_init sysfs:lnk_file read;
 allow vendor_mas_vt_init device:dir rw_dir_perms;
 type_transition vendor_mas_vt_init device:dir mas_vt_device "virtio-ports";
 allow vendor_mas_vt_init mas_vt_device:dir create_dir_perms;

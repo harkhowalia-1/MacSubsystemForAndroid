@@ -4,3 +4,4 @@
 /dev/vport*p*             0660   mediacodec system
 /dev/block/pmem*          0660   mediacodec system
 /dev/pmem*                0660   mediacodec system
+/dev/dax*                 0660   mediacodec system

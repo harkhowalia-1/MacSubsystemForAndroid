@@ -19,6 +19,7 @@ enum MASDisplayConstants {
     static let shmMagic: UInt32 = 0x4D41_5344 // "MASD"
     static let shmVersion: UInt32 = 1
     static let shmHeaderSize = 64
+    static let shmDaxHeaderOffset = 2 * 1024 * 1024 // 2 MiB mirror header for /dev/dax*
     static let shmRegionSize = 256 * 1024 * 1024 // 256 MiB
     static let shmSlotOffset = 4 * 1024 * 1024   // 4 MiB
     static let shmSlotSize = 36 * 1024 * 1024    // 36 MiB (fits 4096x2160 RGBA_8888)

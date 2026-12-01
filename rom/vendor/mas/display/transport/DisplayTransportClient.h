@@ -44,6 +44,12 @@ public:
 
     bool isConnected() const { return connected_.load(std::memory_order_acquire); }
     bool hasShm() const { return shm_.isOpen(); }
+    const char* shmModeName() const {
+        if (!shm_.isOpen()) return "off";
+        if (shm_.isDaxMmap()) return "dax-mmap";
+        if (shm_.isMmap()) return "mmap";
+        return "pmem-direct";
+    }
 
     /// Sends a pre-framed `MASDisplayPacket` over the transport.
     bool sendPacket(const uint8_t* data, size_t len);
