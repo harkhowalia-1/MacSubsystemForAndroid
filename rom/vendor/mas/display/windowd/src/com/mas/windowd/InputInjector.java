@@ -76,14 +76,14 @@ final class InputInjector {
         final float fy = Math.max(0f, Math.min(y, height - 1));
         final float pressure = Math.max(0f, Math.min(1f, pressureU16 / 65535.0f));
 
-        // Follow scrcpy's pointer convention: mouse pointer with only primary button
-        // (and not hover) maps to touchscreen so Android apps handle drag/scroll naturally.
+        // Match scrcpy / Android CursorInputMapper convention: mouse pointer events
+        // ALWAYS use SOURCE_MOUSE + TOOL_TYPE_MOUSE with full buttonState and
+        // ACTION_BUTTON_PRESS (after ACTION_DOWN) / ACTION_BUTTON_RELEASE (before
+        // ACTION_UP) so Android text selection, drag-highlight, hover, and context
+        // menus work natively.
         final boolean isMouse = (pointerId == POINTER_MOUSE);
-        final boolean asMouse = isMouse && (action == MotionEvent.ACTION_HOVER_MOVE
-                || (buttons != 0 && buttons != BUTTON_PRIMARY)
-                || (actionButton != 0 && actionButton != BUTTON_PRIMARY));
-        final int source = asMouse ? InputDevice.SOURCE_MOUSE : InputDevice.SOURCE_TOUCHSCREEN;
-        final int toolType = asMouse ? MotionEvent.TOOL_TYPE_MOUSE : MotionEvent.TOOL_TYPE_FINGER;
+        final int source = isMouse ? InputDevice.SOURCE_MOUSE : InputDevice.SOURCE_TOUCHSCREEN;
+        final int toolType = isMouse ? MotionEvent.TOOL_TYPE_MOUSE : MotionEvent.TOOL_TYPE_FINGER;
 
         if (action == MotionEvent.ACTION_HOVER_MOVE) {
             pointerProps[0].clear();
@@ -106,13 +106,14 @@ final class InputInjector {
         PointerState state = pointers.get(pointerId);
         if (state == null) {
             if (pointers.size() >= MAX_POINTERS) return;
-            state = new PointerState(pointerId, allocateLocalId());
+            state = new PointerState(pointerId, isMouse ? 0 : allocateLocalId());
             pointers.put(pointerId, state);
         }
         state.x = fx;
         state.y = fy;
-        state.pressure = (action == MotionEvent.ACTION_UP) ? 0f : Math.max(pressure, 0.01f);
-        state.up = (action == MotionEvent.ACTION_UP);
+        final boolean isFinalUp = (action == MotionEvent.ACTION_UP) && (!isMouse || buttons == 0);
+        state.pressure = isFinalUp ? 0f : Math.max(pressure, 0.01f);
+        state.up = isFinalUp;
 
         int count = 0;
         int actionIndex = 0;
@@ -129,6 +130,73 @@ final class InputInjector {
             count++;
         }
 
+        final int buttonState = isMouse ? buttons : 0;
+
+        if (isMouse) {
+            // For mouse events, follow Android CursorInputMapper / scrcpy ordering:
+            //   First button down:  ACTION_DOWN -> ACTION_BUTTON_PRESS
+            //   Extra button down:  ACTION_BUTTON_PRESS
+            //   Move:               ACTION_MOVE
+            //   Extra button up:    ACTION_BUTTON_RELEASE
+            //   Last button up:     ACTION_BUTTON_RELEASE -> ACTION_UP
+            final boolean isFirstDown = (action == MotionEvent.ACTION_DOWN)
+                    && (actionButton == 0 || buttons == actionButton);
+            if (isFirstDown) {
+                lastTouchDownMs = now;
+            }
+            final long downTime = (lastTouchDownMs == 0) ? now : lastTouchDownMs;
+
+            if (action == MotionEvent.ACTION_DOWN) {
+                if (isFirstDown) {
+                    MotionEvent down = MotionEvent.obtain(
+                            downTime, now, MotionEvent.ACTION_DOWN, count,
+                            pointerProps, pointerCoords, 0, buttonState, 1f, 1f, 0, 0, source, 0);
+                    setEventDisplayId(down, displayId);
+                    injectEvent(down);
+                    down.recycle();
+                }
+                if (actionButton != 0) {
+                    MotionEvent press = MotionEvent.obtain(
+                            downTime, now, MotionEvent.ACTION_BUTTON_PRESS, count,
+                            pointerProps, pointerCoords, 0, buttonState, 1f, 1f, 0, 0, source, 0);
+                    press.setActionButton(actionButton);
+                    setEventDisplayId(press, displayId);
+                    injectEvent(press);
+                    press.recycle();
+                }
+            } else if (action == MotionEvent.ACTION_UP) {
+                if (actionButton != 0) {
+                    MotionEvent rel = MotionEvent.obtain(
+                            downTime, now, MotionEvent.ACTION_BUTTON_RELEASE, count,
+                            pointerProps, pointerCoords, 0, buttonState, 1f, 1f, 0, 0, source, 0);
+                    rel.setActionButton(actionButton);
+                    setEventDisplayId(rel, displayId);
+                    injectEvent(rel);
+                    rel.recycle();
+                }
+                if (isFinalUp) {
+                    MotionEvent up = MotionEvent.obtain(
+                            downTime, now, MotionEvent.ACTION_UP, count,
+                            pointerProps, pointerCoords, 0, buttonState, 1f, 1f, 0, 0, source, 0);
+                    setEventDisplayId(up, displayId);
+                    injectEvent(up);
+                    up.recycle();
+                }
+            } else {
+                MotionEvent move = MotionEvent.obtain(
+                        downTime, now, action, count,
+                        pointerProps, pointerCoords, 0, buttonState, 1f, 1f, 0, 0, source, 0);
+                setEventDisplayId(move, displayId);
+                injectEvent(move);
+                move.recycle();
+            }
+
+            if (state.up) {
+                pointers.remove(pointerId);
+            }
+            return;
+        }
+
         int motionAction = action;
         if (action == MotionEvent.ACTION_DOWN) {
             if (count == 1) {
@@ -142,7 +210,6 @@ final class InputInjector {
             }
         }
 
-        final int buttonState = asMouse ? buttons : 0;
         MotionEvent ev = MotionEvent.obtain(
                 lastTouchDownMs == 0 ? now : lastTouchDownMs,
                 now,
@@ -151,7 +218,7 @@ final class InputInjector {
                 pointerProps,
                 pointerCoords,
                 0,
-                buttonState,
+                0,
                 1f,
                 1f,
                 0,
@@ -161,28 +228,6 @@ final class InputInjector {
         setEventDisplayId(ev, displayId);
         injectEvent(ev);
         ev.recycle();
-
-        if (asMouse && actionButton != 0) {
-            if (action == MotionEvent.ACTION_DOWN) {
-                MotionEvent press = MotionEvent.obtain(
-                        lastTouchDownMs == 0 ? now : lastTouchDownMs, now,
-                        MotionEvent.ACTION_BUTTON_PRESS, count,
-                        pointerProps, pointerCoords, 0, buttons, 1f, 1f, 0, 0, source, 0);
-                press.setActionButton(actionButton);
-                setEventDisplayId(press, displayId);
-                injectEvent(press);
-                press.recycle();
-            } else if (action == MotionEvent.ACTION_UP) {
-                MotionEvent rel = MotionEvent.obtain(
-                        lastTouchDownMs == 0 ? now : lastTouchDownMs, now,
-                        MotionEvent.ACTION_BUTTON_RELEASE, count,
-                        pointerProps, pointerCoords, 0, buttons, 1f, 1f, 0, 0, source, 0);
-                rel.setActionButton(actionButton);
-                setEventDisplayId(rel, displayId);
-                injectEvent(rel);
-                rel.recycle();
-            }
-        }
 
         if (state.up) {
             pointers.remove(pointerId);
