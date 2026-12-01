@@ -20,7 +20,7 @@ final class AndroidWindowController: NSWindowController, NSWindowDelegate {
     private let overlay = SplashOverlay()
     private var connection: ADBConnection?
     private var session: ScrcpySession?
-    private let builder = H264SampleBuilder()
+    private let builder = H26XSampleBuilder()
     private var lastSentSize = (0, 0)
     private var isClosing = false
     private let gamepads = GamepadBridge()
@@ -112,8 +112,9 @@ final class AndroidWindowController: NSWindowController, NSWindowDelegate {
         try connection.connect(timeout: 5, authorizationTimeout: 60)
         var configuration = ScrcpySession.Configuration(package: package, width: max(width, 320),
                                                         height: max(height, 320), dpi: dpi)
-        configuration.showSoftKeyboard = UserDefaults(suiteName: AppConfig.subsystemBundleID)?
-            .bool(forKey: "showSoftKeyboard") ?? false
+        let suite = UserDefaults(suiteName: AppConfig.subsystemBundleID)
+        configuration.showSoftKeyboard = suite?.bool(forKey: "showSoftKeyboard") ?? false
+        configuration.videoCodec = preferredVideoCodec(connection: connection, preference: suite?.string(forKey: "scrcpyVideoCodec"))
         // The performance level sets how smooth (and how costly) the stream is.
         configuration.maxFPS = min(level.maxFPS, max(screenFPS, 30))
         configuration.bitRate = level.videoBitRate
@@ -124,6 +125,21 @@ final class AndroidWindowController: NSWindowController, NSWindowDelegate {
         try ensureServer(connection, at: configuration.serverPath)
         let session = ScrcpySession(connection: connection, configuration: configuration)
         return (connection, session)
+    }
+
+    /// Selects HEVC (`h265`) when requested (or in `"auto"` mode) and the ROM + host
+    /// bridge provide `c2.mas.hevc.encoder`; otherwise stays on H.264 so older ROMs
+    /// never hit `c2.android.hevc.encoder`'s 512x512 software cap.
+    nonisolated private static func preferredVideoCodec(connection: ADBConnection, preference: String?) -> ScrcpySession.VideoCodec {
+        let mode = preference ?? "auto"
+        if mode == "h264" { return .h264 }
+        let vtSocket = SubsystemPaths.support.appendingPathComponent("vt.sock").path
+        guard FileManager.default.fileExists(atPath: vtSocket) else { return .h264 }
+        let probe = (try? connection.execString("grep -q c2.mas.hevc.encoder /odm/etc/media_codecs_c2.xml && echo ok", timeout: 2)) ?? ""
+        if probe.contains("ok") {
+            return .h265
+        }
+        return .h264
     }
 
     /// The Subsystem pushes the server after boot; push it here too if it is missing.
@@ -142,6 +158,9 @@ final class AndroidWindowController: NSWindowController, NSWindowDelegate {
         self.session = session
         displayView.session = session
 
+        session.onVideoCodec = { [weak self] codec in
+            self?.builder.configure(codec: codec)
+        }
         session.onVideoSize = { [weak self] width, height in
             DispatchQueue.main.async {
                 self?.displayView.frameSize = CGSize(width: width, height: height)
