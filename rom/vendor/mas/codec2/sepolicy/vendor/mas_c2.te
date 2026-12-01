@@ -1,0 +1,55 @@
+# Mac Android Subsystem - SELinux policy for the VideoToolbox Codec2 HAL
+# and virtio-serial port initialization helper.
+#
+# Restricts direct read/write access on the com.mas.videotoolbox virtio-serial
+# device to the dedicated vendor_mas_media_c2 Codec2 HAL domain.
+
+type vendor_mas_media_c2, domain;
+type vendor_mas_media_c2_exec, exec_type, vendor_file_type, file_type;
+
+init_daemon_domain(vendor_mas_media_c2)
+hal_server_domain(vendor_mas_media_c2, hal_codec2)
+
+# Grant vendor_mas_media_c2 read/write access to /dev/vport*, /dev/virtio-ports/*,
+# and read-only O_DIRECT access to NVDIMM /dev/block/pmem0 shared memory.
+allow vendor_mas_media_c2 mas_vt_device:chr_file rw_file_perms;
+allow vendor_mas_media_c2 mas_vt_device:blk_file r_file_perms;
+allow vendor_mas_media_c2 mas_vt_device:dir r_dir_perms;
+allow vendor_mas_media_c2 mas_vt_device:lnk_file read;
+allow vendor_mas_media_c2 block_device:dir search;
+allow vendor_mas_media_c2 sysfs:dir r_dir_perms;
+allow vendor_mas_media_c2 sysfs:file { r_file_perms map };
+allow vendor_mas_media_c2 sysfs_gpu:dir r_dir_perms;
+allow vendor_mas_media_c2 sysfs_gpu:file r_file_perms;
+
+# Gralloc / DMA-BUF / ION graphic buffer allocation & minigbm mapping for C2GraphicBlock NV12 output
+hal_client_domain(vendor_mas_media_c2, hal_graphics_allocator)
+allow vendor_mas_media_c2 dmabuf_system_heap_device:chr_file r_file_perms;
+get_prop(vendor_mas_media_c2, vendor_minigbm_prop)
+allow vendor_mas_media_c2 gpu_device:dir r_dir_perms;
+allow vendor_mas_media_c2 gpu_device:chr_file { rw_file_perms map };
+
+# Oneshot boot helper that creates /dev/virtio-ports/com.mas.videotoolbox
+type vendor_mas_vt_init, domain;
+type vendor_mas_vt_init_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(vendor_mas_vt_init)
+
+allow vendor_mas_vt_init vendor_shell_exec:file rx_file_perms;
+allow vendor_mas_vt_init vendor_toolbox_exec:file rx_file_perms;
+allow vendor_mas_vt_init sysfs:dir r_dir_perms;
+allow vendor_mas_vt_init sysfs:file r_file_perms;
+allow vendor_mas_vt_init device:dir rw_dir_perms;
+type_transition vendor_mas_vt_init device:dir mas_vt_device "virtio-ports";
+allow vendor_mas_vt_init mas_vt_device:dir create_dir_perms;
+allow vendor_mas_vt_init mas_vt_device:lnk_file create_file_perms;
+allow vendor_mas_vt_init mas_vt_device:chr_file { getattr setattr };
+allow vendor_mas_vt_init mas_vt_device:blk_file { getattr setattr };
+allow vendor_mas_vt_init block_device:dir search;
+allow vendor_mas_vt_init self:capability { chown fowner fsetid };
+
+# Allow adb shell (userdebug) to inspect and run vt_ping_test against the port.
+userdebug_or_eng(`
+    allow shell mas_vt_device:dir r_dir_perms;
+    allow shell mas_vt_device:lnk_file read;
+    allow shell mas_vt_device:chr_file rw_file_perms;
+')

@@ -1,0 +1,96 @@
+// Mac Android Subsystem - Soong build rules for the MAS VideoToolbox Codec2
+// AIDL HAL service, multiplexed transport client, and diagnostic tools.
+
+cc_library_static {
+    name: "libmas_vt_client",
+    vendor: true,
+    srcs: ["VTSocketClient.cpp"],
+    local_include_dirs: ["include"],
+    export_include_dirs: [
+        ".",
+        "include",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}
+
+cc_binary {
+    name: "vendor.mas.media.c2@1.0-service",
+    vendor: true,
+    relative_install_path: "hw",
+    init_rc: ["init.mas.c2.rc"],
+    vintf_fragments: ["vendor.mas.media.c2.xml"],
+    srcs: [
+        "C2MasVideoDec.cpp",
+        "C2MasComponentStore.cpp",
+        "service.cpp",
+    ],
+    local_include_dirs: ["include"],
+    static_libs: [
+        "libmas_vt_client",
+    ],
+    shared_libs: [
+        "android.hardware.media.c2-V1-ndk",
+        "libbase",
+        "libbinder_ndk",
+        "libcodec2",
+        "libcodec2_aidl",
+        "libcodec2_hal_common",
+        "libcodec2_soft_common",
+        "libcodec2_vndk",
+        "libcutils",
+        "liblog",
+        "libsfplugin_ccodec_utils",
+        "libstagefright_foundation",
+        "libutils",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}
+
+prebuilt_etc {
+    name: "media_codecs_mas.xml",
+    vendor: true,
+    src: "media_codecs_mas.xml",
+}
+
+// Install as /odm/etc/media_codecs_c2.xml so MediaCodecsXmlParser discovers
+// c2.mas.{avc,hevc,vp9,av1}.decoder automatically without colliding with any
+// AOSP module defining /vendor/etc/media_codecs_c2.xml.
+prebuilt_etc {
+    name: "mas_media_codecs_c2.xml",
+    device_specific: true,
+    src: "media_codecs_mas.xml",
+    filename: "media_codecs_c2.xml",
+}
+
+cc_binary {
+    name: "vt_ping_test",
+    vendor: true,
+    srcs: ["tools/vt_ping_test.cpp"],
+    local_include_dirs: ["include"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}
+
+prebuilt_etc {
+    name: "init.mas.vt.rc",
+    vendor: true,
+    sub_dir: "init",
+    src: "init.mas.vt.rc",
+}
+
+sh_binary {
+    name: "init.mas.vt-ports.sh",
+    vendor: true,
+    src: "init.mas.vt-ports.sh",
+}
