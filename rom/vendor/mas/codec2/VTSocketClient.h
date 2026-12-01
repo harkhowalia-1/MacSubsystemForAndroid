@@ -53,8 +53,16 @@ struct VTDecodedOutputFrame {
     size_t dataSize() const { return is_shm ? shm_size : nv12_data.size(); }
 };
 
+struct VTEncodedOutputPacket {
+    uint32_t stream_id = 0;
+    int64_t pts_us = 0;
+    uint32_t flags = 0;
+    std::vector<uint8_t> data;
+};
+
 struct VTStreamCallbacks {
     std::function<void(VTDecodedOutputFrame&&)> on_output_frame;
+    std::function<void(VTEncodedOutputPacket&&)> on_encoded_bitstream;
     std::function<void(VTStatus)> on_error;
 };
 
@@ -105,11 +113,45 @@ public:
     /// Closes an active stream on the host and unregisters its callbacks.
     void closeStream(uint32_t stream_id);
 
+    /// Opens an H.264/HEVC hardware encoder stream on the macOS host and waits
+    /// synchronously for VT_MSG_OPEN_ACK.
+    VTStatus openEncoderStream(uint32_t codec_fourcc,
+                               uint32_t width,
+                               uint32_t height,
+                               uint32_t bitrate_bps,
+                               uint32_t fps_num,
+                               uint32_t keyframe_interval_frames,
+                               uint32_t profile_flags,
+                               VTStreamCallbacks callbacks,
+                               uint32_t* out_stream_id,
+                               int timeout_ms = 3000);
+
+    /// Sends one raw NV12/BGRA/RGBA input frame for hardware encoding (uses
+    /// NVDIMM encode SHM ring when available, falling back to inline packets).
+    /// Pass `data == nullptr, size == 0` with `VT_FLAG_EOS` to drain.
+    VTStatus sendRawInputFrame(uint32_t stream_id,
+                               const uint8_t* data,
+                               size_t size,
+                               uint32_t width,
+                               uint32_t height,
+                               uint32_t stride_y,
+                               uint32_t stride_uv,
+                               int64_t pts_us,
+                               uint32_t flags);
+
+    /// Dynamically updates target bitrate, framerate, or keyframe interval.
+    VTStatus updateEncoderConfig(uint32_t stream_id,
+                                 uint32_t update_mask,
+                                 uint32_t bitrate_bps,
+                                 uint32_t fps_num,
+                                 uint32_t keyframe_interval_frames);
+
     /// Disconnects the underlying transport and stops the background reader thread.
     void disconnect();
 
     bool isConnected() const;
     bool isSharedMemoryMapped() const;
+    bool hasEncodeSharedMemory() const;
     size_t activeStreamCount() const;
 
 private:
@@ -152,6 +194,10 @@ private:
     void handleTransportDisconnect(uint64_t connection_gen, VTStatus reason);
     static void completeAck(const std::shared_ptr<PendingAck>& pending, VTStatus status);
 
+    bool acquireEncodeSlot(uint32_t* out_slot_index, uint32_t* out_generation, int timeout_ms = 100);
+    void releaseEncodeSlot(uint32_t slot_index, uint32_t generation);
+    void resetEncodeSlots();
+
     const std::string endpoint_path_;
     const bool is_unix_socket_;
     const std::string shm_path_;
@@ -164,6 +210,11 @@ private:
     std::unordered_map<uint32_t, std::shared_ptr<StreamEntry>> streams_;
     std::shared_ptr<PendingCaps> pending_caps_;
     VTShmMapper shm_mapper_;
+    std::mutex enc_slot_mutex_;
+    std::condition_variable enc_slot_cv_;
+    std::vector<bool> enc_slot_in_use_;
+    std::vector<uint32_t> enc_slot_generation_;
+    uint32_t enc_slot_cursor_ = 0;
     std::thread reader_thread_;
 };
 

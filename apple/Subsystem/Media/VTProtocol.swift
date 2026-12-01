@@ -12,6 +12,8 @@ enum VTProtocolConstants {
     static let version: UInt16 = VT_PROTOCOL_VERSION
     static let headerSize: Int = Int(VT_PACKET_HEADER_SIZE)
     static let openStreamPayloadSize: Int = Int(VT_OPEN_STREAM_PAYLOAD_SIZE)
+    static let openEncoderPayloadSize: Int = Int(VT_OPEN_ENCODER_PAYLOAD_SIZE)
+    static let encodeConfigPayloadSize: Int = Int(VT_ENCODE_CONFIG_PAYLOAD_SIZE)
     static let openAckPayloadSize: Int = Int(VT_OPEN_ACK_PAYLOAD_SIZE)
     static let outputFrameHeaderSize: Int = Int(VT_OUTPUT_FRAME_HEADER_SIZE)
     static let capsAckPayloadSize: Int = Int(VT_CAPS_ACK_PAYLOAD_SIZE)
@@ -289,6 +291,85 @@ struct VTReleaseSlotRequest: Sendable, Equatable {
             VTReleaseSlotRequest(
                 slotIndex: bytes.loadLE(UInt32.self, at: 0),
                 generation: bytes.loadLE(UInt32.self, at: 4)
+            )
+        }
+    }
+}
+
+/// Swift representation of `VTOpenEncoderPayload` (28 bytes on wire, little-endian).
+struct VTOpenEncoderRequest: Sendable, Equatable {
+    var codecFourCC: UInt32
+    var width: UInt32
+    var height: UInt32
+    var bitrateBps: UInt32
+    var fpsNum: UInt32
+    var keyframeIntervalFrames: UInt32
+    var profileFlags: UInt32
+
+    func serialize() -> Data {
+        var data = Data()
+        data.reserveCapacity(VTProtocolConstants.openEncoderPayloadSize)
+        data.appendLE(codecFourCC)
+        data.appendLE(width)
+        data.appendLE(height)
+        data.appendLE(bitrateBps)
+        data.appendLE(fpsNum)
+        data.appendLE(keyframeIntervalFrames)
+        data.appendLE(profileFlags)
+        return data
+    }
+
+    static func deserialize(from data: Data) -> VTOpenEncoderRequest? {
+        guard data.count == VTProtocolConstants.openEncoderPayloadSize else { return nil }
+        return data.withUnsafeBytes { bytes in
+            VTOpenEncoderRequest(
+                codecFourCC: bytes.loadLE(UInt32.self, at: 0),
+                width: bytes.loadLE(UInt32.self, at: 4),
+                height: bytes.loadLE(UInt32.self, at: 8),
+                bitrateBps: bytes.loadLE(UInt32.self, at: 12),
+                fpsNum: bytes.loadLE(UInt32.self, at: 16),
+                keyframeIntervalFrames: bytes.loadLE(UInt32.self, at: 20),
+                profileFlags: bytes.loadLE(UInt32.self, at: 24)
+            )
+        }
+    }
+
+    var isSupportedEncoderCodec: Bool {
+        codecFourCC == VT_CODEC_AVC1.rawValue || codecFourCC == VT_CODEC_HVC1.rawValue
+    }
+
+    var isDimensionsValid: Bool {
+        width >= 16 && height >= 16 &&
+        width <= VTProtocolConstants.maxVideoWidth &&
+        height <= VTProtocolConstants.maxVideoHeight
+    }
+}
+
+/// Swift representation of `VTEncodeConfigPayload` (16 bytes on wire, little-endian).
+struct VTEncodeConfigUpdate: Sendable, Equatable {
+    var updateMask: UInt32
+    var bitrateBps: UInt32
+    var fpsNum: UInt32
+    var keyframeIntervalFrames: UInt32
+
+    func serialize() -> Data {
+        var data = Data()
+        data.reserveCapacity(VTProtocolConstants.encodeConfigPayloadSize)
+        data.appendLE(updateMask)
+        data.appendLE(bitrateBps)
+        data.appendLE(fpsNum)
+        data.appendLE(keyframeIntervalFrames)
+        return data
+    }
+
+    static func deserialize(from data: Data) -> VTEncodeConfigUpdate? {
+        guard data.count == VTProtocolConstants.encodeConfigPayloadSize else { return nil }
+        return data.withUnsafeBytes { bytes in
+            VTEncodeConfigUpdate(
+                updateMask: bytes.loadLE(UInt32.self, at: 0),
+                bitrateBps: bytes.loadLE(UInt32.self, at: 4),
+                fpsNum: bytes.loadLE(UInt32.self, at: 8),
+                keyframeIntervalFrames: bytes.loadLE(UInt32.self, at: 12)
             )
         }
     }

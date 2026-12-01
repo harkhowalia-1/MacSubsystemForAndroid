@@ -170,6 +170,11 @@ bool VTSocketClient::isSharedMemoryMapped() const {
     return shm_mapper_.isMapped();
 }
 
+bool VTSocketClient::hasEncodeSharedMemory() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return shm_mapper_.hasEncodeRing();
+}
+
 size_t VTSocketClient::activeStreamCount() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
     return streams_.size();
@@ -558,6 +563,238 @@ void VTSocketClient::closeStream(uint32_t stream_id) {
     }
 }
 
+bool VTSocketClient::acquireEncodeSlot(uint32_t* out_slot_index, uint32_t* out_generation, int timeout_ms) {
+    uint32_t start = 0;
+    uint32_t count = 0;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!shm_mapper_.hasEncodeRing()) return false;
+        start = shm_mapper_.encodeSlotStart();
+        count = shm_mapper_.encodeSlotCount();
+    }
+    if (count == 0) return false;
+
+    std::unique_lock<std::mutex> lock(enc_slot_mutex_);
+    if (enc_slot_in_use_.size() != count) {
+        enc_slot_in_use_.assign(count, false);
+        enc_slot_generation_.assign(count, 0);
+        enc_slot_cursor_ = 0;
+    }
+
+    auto tryAcquire = [&]() -> bool {
+        for (uint32_t offset = 0; offset < count; ++offset) {
+            uint32_t local_idx = (enc_slot_cursor_ + offset) % count;
+            if (!enc_slot_in_use_[local_idx]) {
+                enc_slot_in_use_[local_idx] = true;
+                uint32_t gen = ++enc_slot_generation_[local_idx];
+                if (gen == 0) gen = ++enc_slot_generation_[local_idx];
+                enc_slot_cursor_ = (local_idx + 1u) % count;
+                *out_slot_index = start + local_idx;
+                *out_generation = gen;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if (tryAcquire()) return true;
+    return enc_slot_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), tryAcquire);
+}
+
+void VTSocketClient::releaseEncodeSlot(uint32_t slot_index, uint32_t generation) {
+    uint32_t start = 0;
+    uint32_t count = 0;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        start = shm_mapper_.encodeSlotStart();
+        count = shm_mapper_.encodeSlotCount();
+    }
+    if (count == 0 || slot_index < start || slot_index >= start + count) return;
+    const uint32_t local_idx = slot_index - start;
+
+    std::lock_guard<std::mutex> lock(enc_slot_mutex_);
+    if (local_idx < enc_slot_in_use_.size() && enc_slot_in_use_[local_idx] &&
+        (generation == 0 || enc_slot_generation_[local_idx] == generation)) {
+        enc_slot_in_use_[local_idx] = false;
+        enc_slot_cv_.notify_all();
+    }
+}
+
+void VTSocketClient::resetEncodeSlots() {
+    std::lock_guard<std::mutex> lock(enc_slot_mutex_);
+    std::fill(enc_slot_in_use_.begin(), enc_slot_in_use_.end(), false);
+    enc_slot_cv_.notify_all();
+}
+
+VTStatus VTSocketClient::openEncoderStream(uint32_t codec_fourcc,
+                                           uint32_t width,
+                                           uint32_t height,
+                                           uint32_t bitrate_bps,
+                                           uint32_t fps_num,
+                                           uint32_t keyframe_interval_frames,
+                                           uint32_t profile_flags,
+                                           VTStreamCallbacks callbacks,
+                                           uint32_t* out_stream_id,
+                                           int timeout_ms) {
+    if (!out_stream_id) return VT_STATUS_ERR_INVALID_PARAM;
+    if (width < 16 || height < 16 || width > VT_MAX_VIDEO_WIDTH || height > VT_MAX_VIDEO_HEIGHT) {
+        return VT_STATUS_ERR_INVALID_PARAM;
+    }
+
+    VTStatus conn_st = ensureConnected();
+    if (conn_st != VT_STATUS_OK) {
+        return conn_st;
+    }
+
+    uint32_t stream_id = next_stream_id_.fetch_add(1, std::memory_order_relaxed);
+    if (stream_id == 0) {
+        stream_id = next_stream_id_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    auto pending = std::make_shared<PendingAck>();
+    auto entry = std::make_shared<StreamEntry>();
+    entry->stream_id = stream_id;
+    entry->callbacks = std::move(callbacks);
+    entry->pending_open = pending;
+
+    bool shm_ready = false;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!shm_mapper_.isMapped()) {
+            (void)shm_mapper_.map(shm_path_);
+        }
+        shm_ready = shm_mapper_.hasEncodeRing();
+        streams_[stream_id] = entry;
+    }
+
+    VTOpenEncoderPayload req{};
+    req.codec_fourcc = codec_fourcc;
+    req.width = width;
+    req.height = height;
+    req.bitrate_bps = bitrate_bps;
+    req.fps_num = fps_num;
+    req.keyframe_interval_frames = keyframe_interval_frames;
+    req.profile_flags = profile_flags;
+
+    VTStatus send_st = sendPacket(VT_MSG_OPEN_ENCODER,
+                                  stream_id,
+                                  shm_ready ? VT_FLAG_SHM_READY : VT_FLAG_NONE,
+                                  0,
+                                  reinterpret_cast<const uint8_t*>(&req),
+                                  sizeof(req));
+    if (send_st != VT_STATUS_OK) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        streams_.erase(stream_id);
+        return send_st;
+    }
+
+    VTStatus ack_status = VT_STATUS_ERR_INTERNAL;
+    {
+        std::unique_lock<std::mutex> ulock(pending->mutex);
+        const bool ok = pending->cv.wait_for(
+            ulock,
+            std::chrono::milliseconds(timeout_ms),
+            [&] { return pending->completed; });
+        if (ok) {
+            ack_status = pending->status;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        auto it = streams_.find(stream_id);
+        if (it != streams_.end()) {
+            it->second->pending_open.reset();
+            if (ack_status != VT_STATUS_OK) {
+                streams_.erase(it);
+            }
+        }
+    }
+
+    if (ack_status == VT_STATUS_OK) {
+        *out_stream_id = stream_id;
+    }
+    return ack_status;
+}
+
+VTStatus VTSocketClient::sendRawInputFrame(uint32_t stream_id,
+                                           const uint8_t* data,
+                                           size_t size,
+                                           uint32_t width,
+                                           uint32_t height,
+                                           uint32_t stride_y,
+                                           uint32_t stride_uv,
+                                           int64_t pts_us,
+                                           uint32_t flags) {
+    if (!data || size == 0) {
+        if ((flags & VT_FLAG_EOS) != 0) {
+            return sendPacket(VT_MSG_INPUT_FRAME, stream_id, flags, pts_us, nullptr, 0);
+        }
+        return VT_STATUS_ERR_INVALID_PARAM;
+    }
+
+    // Fast path: write raw frame into guest->host NVDIMM/mmap encode SHM ring.
+    uint32_t slot_index = 0;
+    uint32_t generation = 0;
+    if (acquireEncodeSlot(&slot_index, &generation)) {
+        uint32_t byte_offset = 0;
+        if (shm_mapper_.writeSlot(slot_index, data, size, &byte_offset)) {
+            VTOutputFrameShmDescriptor desc{};
+            desc.slot_index = slot_index;
+            desc.generation = generation;
+            desc.byte_offset = byte_offset;
+            desc.byte_length = static_cast<uint32_t>(size);
+            desc.width = width;
+            desc.height = height;
+            desc.stride_y = stride_y;
+            desc.stride_uv = stride_uv;
+            VTStatus st = sendPacket(VT_MSG_INPUT_FRAME_SHM,
+                                     stream_id,
+                                     flags,
+                                     pts_us,
+                                     reinterpret_cast<const uint8_t*>(&desc),
+                                     sizeof(desc));
+            if (st != VT_STATUS_OK) {
+                releaseEncodeSlot(slot_index, generation);
+            }
+            return st;
+        }
+        releaseEncodeSlot(slot_index, generation);
+    }
+
+    // Inline fallback: 16-byte VTOutputFrameHeader + raw pixel bytes.
+    if (sizeof(VTOutputFrameHeader) + size > VT_MAX_PAYLOAD_LEN) {
+        return VT_STATUS_ERR_NO_MEMORY;
+    }
+    std::vector<uint8_t> wire(sizeof(VTOutputFrameHeader) + size);
+    VTOutputFrameHeader fhdr{};
+    fhdr.width = width;
+    fhdr.height = height;
+    fhdr.stride_y = stride_y;
+    fhdr.stride_uv = stride_uv;
+    std::memcpy(wire.data(), &fhdr, sizeof(fhdr));
+    std::memcpy(wire.data() + sizeof(fhdr), data, size);
+    return sendPacket(VT_MSG_INPUT_FRAME, stream_id, flags, pts_us, wire.data(), wire.size());
+}
+
+VTStatus VTSocketClient::updateEncoderConfig(uint32_t stream_id,
+                                             uint32_t update_mask,
+                                             uint32_t bitrate_bps,
+                                             uint32_t fps_num,
+                                             uint32_t keyframe_interval_frames) {
+    VTEncodeConfigPayload cfg{};
+    cfg.update_mask = update_mask;
+    cfg.bitrate_bps = bitrate_bps;
+    cfg.fps_num = fps_num;
+    cfg.keyframe_interval_frames = keyframe_interval_frames;
+    return sendPacket(VT_MSG_ENCODE_CONFIG,
+                      stream_id,
+                      VT_FLAG_NONE,
+                      0,
+                      reinterpret_cast<const uint8_t*>(&cfg),
+                      sizeof(cfg));
+}
+
 void VTSocketClient::readerThreadMain(int fd, uint64_t connection_gen) {
     BufferedReader reader(fd);
     VTPacketHeader hdr{};
@@ -594,6 +831,15 @@ void VTSocketClient::dispatchPacket(const VTPacketHeader& hdr, std::vector<uint8
                 pending->completed = true;
             }
             pending->cv.notify_all();
+        }
+        return;
+    }
+
+    if (hdr.msg_type == VT_MSG_RELEASE_INPUT_SLOT) {
+        if (payload.size() == sizeof(VTReleaseSlotPayload)) {
+            VTReleaseSlotPayload rel{};
+            std::memcpy(&rel, payload.data(), sizeof(rel));
+            releaseEncodeSlot(rel.slot_index, rel.generation);
         }
         return;
     }
@@ -738,6 +984,17 @@ void VTSocketClient::dispatchPacket(const VTPacketHeader& hdr, std::vector<uint8
             releaseSlot();
             break;
         }
+        case VT_MSG_OUTPUT_BITSTREAM: {
+            VTEncodedOutputPacket pkt;
+            pkt.stream_id = hdr.stream_id;
+            pkt.pts_us = hdr.pts_us;
+            pkt.flags = hdr.flags;
+            pkt.data = std::move(payload);
+            if (entry->callbacks.on_encoded_bitstream) {
+                entry->callbacks.on_encoded_bitstream(std::move(pkt));
+            }
+            break;
+        }
         case VT_MSG_ERROR: {
             VTStatus status = VT_STATUS_ERR_DECODE;
             if (payload.size() == sizeof(VTOpenAckPayload)) {
@@ -776,6 +1033,7 @@ void VTSocketClient::handleTransportDisconnect(uint64_t connection_gen, VTStatus
     if (fd_to_close >= 0) {
         ::close(fd_to_close);
     }
+    resetEncodeSlots();
     if (caps_waiter) {
         std::lock_guard<std::mutex> lk(caps_waiter->mutex);
         if (!caps_waiter->completed) {

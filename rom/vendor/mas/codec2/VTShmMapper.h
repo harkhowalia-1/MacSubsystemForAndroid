@@ -26,6 +26,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <mutex>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -75,12 +76,26 @@ public:
             pmem_scratch_ = nullptr;
             pmem_scratch_cap_ = 0;
         }
+        if (write_scratch_) {
+            std::free(write_scratch_);
+            write_scratch_ = nullptr;
+            write_scratch_cap_ = 0;
+        }
+        writable_ = false;
         header_ = {};
     }
 
     bool isMapped() const { return base_ != nullptr || pmem_fd_ >= 0; }
+    bool isWritable() const { return writable_; }
     bool isPmemDirect() const { return pmem_fd_ >= 0; }
     const VTShmRegionHeader& header() const { return header_; }
+    uint32_t encodeSlotStart() const { return header_.encode_slot_start; }
+    uint32_t encodeSlotCount() const { return header_.encode_slot_count; }
+    bool hasEncodeRing() const {
+        return writable_ &&
+               header_.encode_slot_count > 0 &&
+               header_.encode_slot_start + header_.encode_slot_count <= header_.slot_count;
+    }
 
     /// Returns a direct read-only pointer into the mmap'd shared memory slot
     /// (ivshmem / POSIX file mode).
@@ -140,6 +155,68 @@ public:
         return pmem_scratch_;
     }
 
+    /// Writes raw encode input bytes into a guest->host encode SHM slot.
+    /// In mmap mode this is a direct memcpy into shared RAM; in NVDIMM
+    /// `/dev/block/pmem0` O_DIRECT mode it performs a page-aligned `pwrite()`
+    /// straight into host-shared physical RAM (~2.9 GB/s).
+    bool writeSlot(uint32_t slot_index, const uint8_t* data, size_t byte_length, uint32_t* out_offset) {
+        if (!hasEncodeRing() || !data || byte_length == 0 || byte_length > header_.slot_size) {
+            return false;
+        }
+        if (slot_index < header_.encode_slot_start ||
+            slot_index >= header_.encode_slot_start + header_.encode_slot_count) {
+            return false;
+        }
+        const uint64_t off64 =
+            static_cast<uint64_t>(header_.data_offset) +
+            static_cast<uint64_t>(slot_index) * header_.slot_size;
+        if (off64 + byte_length > header_.region_size) {
+            return false;
+        }
+        const uint32_t byte_offset = static_cast<uint32_t>(off64);
+
+        if (base_) {
+            std::memcpy(const_cast<uint8_t*>(base_) + byte_offset, data, byte_length);
+            if (out_offset) *out_offset = byte_offset;
+            return true;
+        }
+        if (pmem_fd_ < 0) return false;
+
+        constexpr size_t kAlign = 4096u;
+        if ((byte_offset % kAlign) != 0) return false;
+        const size_t aligned_len = (byte_length + (kAlign - 1u)) & ~(kAlign - 1u);
+        if (off64 + aligned_len > header_.region_size) return false;
+
+        std::lock_guard<std::mutex> lock(write_mutex_);
+        if (write_scratch_cap_ < aligned_len) {
+            void* mem = nullptr;
+            if (::posix_memalign(&mem, kAlign, aligned_len) != 0 || !mem) {
+                return false;
+            }
+            std::free(write_scratch_);
+            write_scratch_ = static_cast<uint8_t*>(mem);
+            write_scratch_cap_ = aligned_len;
+        }
+        std::memcpy(write_scratch_, data, byte_length);
+        if (aligned_len > byte_length) {
+            std::memset(write_scratch_ + byte_length, 0, aligned_len - byte_length);
+        }
+
+        size_t total = 0;
+        while (total < aligned_len) {
+            ssize_t n = ::pwrite(pmem_fd_,
+                                 write_scratch_ + total,
+                                 aligned_len - total,
+                                 static_cast<off_t>(byte_offset + total));
+            if (n <= 0) {
+                return false;
+            }
+            total += static_cast<size_t>(n);
+        }
+        if (out_offset) *out_offset = byte_offset;
+        return true;
+    }
+
 private:
     static bool validateHeader(const VTShmRegionHeader& hdr, size_t max_region_size) {
         if (hdr.magic != VT_SHM_MAGIC || hdr.version != VT_SHM_VERSION) return false;
@@ -156,7 +233,12 @@ private:
     }
 
     bool mapMmapFile(const std::string& target) {
-        int fd = ::open(target.c_str(), O_RDONLY | O_CLOEXEC);
+        bool rw = true;
+        int fd = ::open(target.c_str(), O_RDWR | O_CLOEXEC);
+        if (fd < 0) {
+            rw = false;
+            fd = ::open(target.c_str(), O_RDONLY | O_CLOEXEC);
+        }
         if (fd < 0) return false;
 
         struct stat st{};
@@ -166,7 +248,11 @@ private:
         }
 
         const size_t map_size = static_cast<size_t>(st.st_size);
-        void* ptr = ::mmap(nullptr, map_size, PROT_READ, MAP_SHARED, fd, 0);
+        void* ptr = ::mmap(nullptr, map_size, rw ? (PROT_READ | PROT_WRITE) : PROT_READ, MAP_SHARED, fd, 0);
+        if ((ptr == MAP_FAILED || !ptr) && rw) {
+            rw = false;
+            ptr = ::mmap(nullptr, map_size, PROT_READ, MAP_SHARED, fd, 0);
+        }
         ::close(fd);
         if (ptr == MAP_FAILED || !ptr) {
             return false;
@@ -181,13 +267,19 @@ private:
 
         base_ = static_cast<const uint8_t*>(ptr);
         mapped_size_ = map_size;
+        writable_ = rw;
         header_ = hdr;
         return true;
     }
 
 #ifdef O_DIRECT
     bool openPmemDirect(const char* dev_path) {
-        int fd = ::open(dev_path, O_RDONLY | O_DIRECT | O_CLOEXEC);
+        bool rw = true;
+        int fd = ::open(dev_path, O_RDWR | O_DIRECT | O_CLOEXEC);
+        if (fd < 0) {
+            rw = false;
+            fd = ::open(dev_path, O_RDONLY | O_DIRECT | O_CLOEXEC);
+        }
         if (fd < 0) return false;
 
         void* hdr_page = nullptr;
@@ -216,6 +308,7 @@ private:
         }
 
         pmem_fd_ = fd;
+        writable_ = rw;
         header_ = hdr;
         return true;
     }
@@ -259,8 +352,12 @@ private:
     const uint8_t* base_ = nullptr;
     size_t mapped_size_ = 0;
     int pmem_fd_ = -1;
+    bool writable_ = false;
     uint8_t* pmem_scratch_ = nullptr;
     size_t pmem_scratch_cap_ = 0;
+    std::mutex write_mutex_;
+    uint8_t* write_scratch_ = nullptr;
+    size_t write_scratch_cap_ = 0;
     VTShmRegionHeader header_{};
 };
 

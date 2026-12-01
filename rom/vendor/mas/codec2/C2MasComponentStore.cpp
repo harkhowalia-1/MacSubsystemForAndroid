@@ -8,6 +8,7 @@
 #define LOG_TAG "C2MasComponentStore"
 
 #include "C2MasVideoDec.h"
+#include "C2MasVideoEnc.h"
 
 #include <C2ComponentFactory.h>
 #include <C2PlatformSupport.h>
@@ -28,8 +29,10 @@ constexpr char kAvcDecoderName[] = "c2.mas.avc.decoder";
 constexpr char kHevcDecoderName[] = "c2.mas.hevc.decoder";
 constexpr char kVp9DecoderName[] = "c2.mas.vp9.decoder";
 constexpr char kAv1DecoderName[] = "c2.mas.av1.decoder";
+constexpr char kAvcEncoderName[] = "c2.mas.avc.encoder";
+constexpr char kHevcEncoderName[] = "c2.mas.hevc.encoder";
 
-// Default hardware vendor rank (beats c2.android.* software rank 0x100).
+// Default hardware vendor rank (beats c2.android.* software rank 0x100/0x200).
 constexpr uint32_t kMasHardwareRank = 0x10;
 
 class C2MasComponentFactory : public C2ComponentFactory {
@@ -57,11 +60,38 @@ private:
     std::shared_ptr<C2ReflectorHelper> mReflector;
 };
 
-std::shared_ptr<const C2Component::Traits> makeTraits(const char* name, const char* mime) {
+class C2MasEncoderFactory : public C2ComponentFactory {
+public:
+    C2MasEncoderFactory(std::string name,
+                        C2MasVideoEnc::CodecType codec,
+                        std::shared_ptr<C2ReflectorHelper> reflector)
+        : mName(std::move(name)), mCodec(codec), mReflector(std::move(reflector)) {}
+
+    c2_status_t createComponent(c2_node_id_t id,
+                                std::shared_ptr<C2Component>* const component,
+                                ComponentDeleter deleter) override {
+        return C2MasVideoEnc::createComponent(mName.c_str(), id, mCodec, mReflector, component, deleter);
+    }
+
+    c2_status_t createInterface(c2_node_id_t id,
+                                std::shared_ptr<C2ComponentInterface>* const interface,
+                                InterfaceDeleter deleter) override {
+        return C2MasVideoEnc::createInterface(mName.c_str(), id, mCodec, mReflector, interface, deleter);
+    }
+
+private:
+    std::string mName;
+    C2MasVideoEnc::CodecType mCodec;
+    std::shared_ptr<C2ReflectorHelper> mReflector;
+};
+
+std::shared_ptr<const C2Component::Traits> makeTraits(const char* name,
+                                                      const char* mime,
+                                                      C2Component::kind_t kind) {
     auto traits = std::make_shared<C2Component::Traits>();
     traits->name = name;
     traits->domain = C2Component::DOMAIN_VIDEO;
-    traits->kind = C2Component::KIND_DECODER;
+    traits->kind = kind;
     traits->mediaType = mime;
     traits->rank = kMasHardwareRank;
     return traits;
@@ -70,7 +100,8 @@ std::shared_ptr<const C2Component::Traits> makeTraits(const char* name, const ch
 class C2MasComponentStore : public C2ComponentStore {
 public:
     C2MasComponentStore()
-        : mReflector(std::make_shared<C2ReflectorHelper>()) {
+        : mReflector(std::make_shared<C2ReflectorHelper>()),
+          mPlatformStore(android::GetCodec2PlatformComponentStore()) {
         // Query macOS host VideoToolbox capabilities at boot so only codecs
         // supported by the host are advertised (e.g., AV1 is hidden on M1/M2
         // hosts and enabled on M3/M4+ hosts). If the host bridge is unavailable
@@ -100,6 +131,12 @@ public:
         }
         if ((caps.codec_mask & VT_CAP_AV01) != 0) {
             registerCodec(kAv1DecoderName, MEDIA_MIMETYPE_VIDEO_AV1, C2MasVideoDec::CodecType::kAv1);
+        }
+        if ((caps.codec_mask & VT_CAP_ENC_AVC1) != 0) {
+            registerEncoder(kAvcEncoderName, MEDIA_MIMETYPE_VIDEO_AVC, C2MasVideoEnc::CodecType::kAvc);
+        }
+        if ((caps.codec_mask & VT_CAP_ENC_HVC1) != 0) {
+            registerEncoder(kHevcEncoderName, MEDIA_MIMETYPE_VIDEO_HEVC, C2MasVideoEnc::CodecType::kHevc);
         }
     }
 
@@ -133,17 +170,18 @@ public:
     c2_status_t query_sm(const std::vector<C2Param*>& stackParams,
                          const std::vector<C2Param::Index>& heapParamIndices,
                          std::vector<std::unique_ptr<C2Param>>* const heapParams) const override {
-        (void)stackParams;
-        (void)heapParamIndices;
-        (void)heapParams;
-        return C2_OK;
+        if (mPlatformStore && mPlatformStore.get() != this) {
+            return mPlatformStore->query_sm(stackParams, heapParamIndices, heapParams);
+        }
+        return C2_OMITTED;
     }
 
     c2_status_t config_sm(const std::vector<C2Param*>& params,
                           std::vector<std::unique_ptr<C2SettingResult>>* const failures) override {
-        (void)params;
-        (void)failures;
-        return C2_OK;
+        if (mPlatformStore && mPlatformStore.get() != this) {
+            return mPlatformStore->config_sm(params, failures);
+        }
+        return C2_OMITTED;
     }
 
     std::shared_ptr<C2ParamReflector> getParamReflector() const override {
@@ -152,23 +190,33 @@ public:
 
     c2_status_t querySupportedParams_nb(
         std::vector<std::shared_ptr<C2ParamDescriptor>>* const params) const override {
-        (void)params;
+        if (mPlatformStore && mPlatformStore.get() != this) {
+            return mPlatformStore->querySupportedParams_nb(params);
+        }
         return C2_OK;
     }
 
     c2_status_t querySupportedValues_sm(
         std::vector<C2FieldSupportedValuesQuery>& fields) const override {
-        (void)fields;
+        if (mPlatformStore && mPlatformStore.get() != this) {
+            return mPlatformStore->querySupportedValues_sm(fields);
+        }
         return C2_OK;
     }
 
 private:
     void registerCodec(const char* name, const char* mime, C2MasVideoDec::CodecType codec) {
-        mTraits.push_back(makeTraits(name, mime));
+        mTraits.push_back(makeTraits(name, mime, C2Component::KIND_DECODER));
         mFactories[name] = std::make_shared<C2MasComponentFactory>(name, codec, mReflector);
     }
 
+    void registerEncoder(const char* name, const char* mime, C2MasVideoEnc::CodecType codec) {
+        mTraits.push_back(makeTraits(name, mime, C2Component::KIND_ENCODER));
+        mFactories[name] = std::make_shared<C2MasEncoderFactory>(name, codec, mReflector);
+    }
+
     std::shared_ptr<C2ReflectorHelper> mReflector;
+    std::shared_ptr<C2ComponentStore> mPlatformStore;
     std::vector<std::shared_ptr<const C2Component::Traits>> mTraits;
     std::map<C2String, std::shared_ptr<C2ComponentFactory>> mFactories;
 };

@@ -47,6 +47,7 @@ final class VideoToolboxBridge: @unchecked Sendable {
         let isEcho: Bool
         let decodeQueue: DispatchQueue
         var decoder: VTDecoderSession?
+        var encoder: VTEncoderSession?
         var csdData: Data
         var framesReceived: UInt64
     }
@@ -344,6 +345,12 @@ final class VideoToolboxBridge: @unchecked Sendable {
             handleQueryCaps(header: header, on: client)
         case VT_MSG_RELEASE_SLOT:
             handleReleaseSlot(payload: payload)
+        case VT_MSG_OPEN_ENCODER:
+            handleOpenEncoder(header: header, payload: payload, on: client)
+        case VT_MSG_INPUT_FRAME_SHM:
+            handleInputFrameShm(header: header, payload: payload, on: client)
+        case VT_MSG_ENCODE_CONFIG:
+            handleEncodeConfig(header: header, payload: payload, on: client)
         default:
             Self.logger.warning("Unhandled guest message type \(msgType.rawValue) for stream \(header.streamID)")
             _ = sendAck(msgType: VT_MSG_ERROR, streamID: header.streamID, status: VT_STATUS_ERR_UNSUPPORTED, on: client)
@@ -451,6 +458,7 @@ final class VideoToolboxBridge: @unchecked Sendable {
             isEcho: isEchoStream,
             decodeQueue: DispatchQueue(label: "msa.videotoolbox.stream.\(client.id).\(header.streamID)", qos: .userInitiated),
             decoder: decoderSession,
+            encoder: nil,
             csdData: Data(),
             framesReceived: 0
         )
@@ -458,11 +466,163 @@ final class VideoToolboxBridge: @unchecked Sendable {
         // If a guest restarted without sending CLOSE_STREAM, replace the stale session cleanly.
         if let oldSession = client.replaceStream(session) {
             oldSession.decoder?.invalidate()
+            oldSession.encoder?.invalidate()
             sharedMemoryPool?.releaseAllSlots(forStreamID: header.streamID)
             Self.logger.info("Replaced stale stream #\(header.streamID) on connection #\(client.id)")
         }
 
         _ = sendAck(msgType: VT_MSG_OPEN_ACK, streamID: header.streamID, status: VT_STATUS_OK, on: client)
+    }
+
+    private func handleOpenEncoder(header: VTHeader, payload: Data, on client: ClientConnection) {
+        guard let request = VTOpenEncoderRequest.deserialize(from: payload) else {
+            _ = sendAck(msgType: VT_MSG_OPEN_ACK, streamID: header.streamID, status: VT_STATUS_ERR_INVALID_PARAM, on: client)
+            return
+        }
+        guard request.isDimensionsValid else {
+            _ = sendAck(msgType: VT_MSG_OPEN_ACK, streamID: header.streamID, status: VT_STATUS_ERR_INVALID_PARAM, on: client)
+            return
+        }
+        guard request.isSupportedEncoderCodec else {
+            _ = sendAck(msgType: VT_MSG_OPEN_ACK, streamID: header.streamID, status: VT_STATUS_ERR_UNSUPPORTED, on: client)
+            return
+        }
+
+        let capMask = effectiveCapabilityMask
+        let streamID = header.streamID
+        let encoderSession: VTEncoderSession
+        do {
+            encoderSession = try VTEncoderSession(
+                codecFourCC: request.codecFourCC,
+                width: request.width,
+                height: request.height,
+                bitrateBps: request.bitrateBps,
+                fpsNum: request.fpsNum,
+                keyframeIntervalFrames: request.keyframeIntervalFrames,
+                profileFlags: request.profileFlags,
+                requireHardware: true,
+                capabilityMask: capMask
+            ) { [weak client] encoded in
+                guard let client else { return }
+                let packet = VTPacket(
+                    msgType: VT_MSG_OUTPUT_BITSTREAM,
+                    streamID: streamID,
+                    flags: encoded.flags,
+                    ptsUs: encoded.ptsUs,
+                    payload: encoded.data
+                )
+                _ = client.send(packet.serialize())
+            }
+        } catch let err as VTEncoderError {
+            _ = sendAck(msgType: VT_MSG_OPEN_ACK, streamID: streamID, status: err.vtStatus, on: client)
+            return
+        } catch {
+            _ = sendAck(msgType: VT_MSG_OPEN_ACK, streamID: streamID, status: VT_STATUS_ERR_INTERNAL, on: client)
+            return
+        }
+
+        let session = StreamSession(
+            streamID: streamID,
+            codecFourCC: request.codecFourCC,
+            width: request.width,
+            height: request.height,
+            isEcho: false,
+            decodeQueue: DispatchQueue(label: "msa.videotoolbox.enc.\(client.id).\(streamID)", qos: .userInitiated),
+            decoder: nil,
+            encoder: encoderSession,
+            csdData: Data(),
+            framesReceived: 0
+        )
+
+        if let oldSession = client.replaceStream(session) {
+            oldSession.decoder?.invalidate()
+            oldSession.encoder?.invalidate()
+            sharedMemoryPool?.releaseAllSlots(forStreamID: streamID)
+            Self.logger.info("Replaced stale stream #\(streamID) on connection #\(client.id)")
+        }
+
+        _ = sendAck(msgType: VT_MSG_OPEN_ACK, streamID: streamID, status: VT_STATUS_OK, on: client)
+    }
+
+    private func handleInputFrameShm(header: VTHeader, payload: Data, on client: ClientConnection) {
+        guard let desc = VTShmFrameDescriptor.deserialize(from: payload) else {
+            _ = sendAck(msgType: VT_MSG_ERROR, streamID: header.streamID, status: VT_STATUS_ERR_PROTOCOL, on: client)
+            return
+        }
+        var encoder: VTEncoderSession?
+        var queue: DispatchQueue?
+        let updated = client.updateStream(id: header.streamID) { session in
+            session.framesReceived += 1
+            encoder = session.encoder
+            queue = session.decodeQueue
+        }
+        let releaseInputSlot: @Sendable () -> Void = { [weak client] in
+            guard let client else { return }
+            let rel = VTReleaseSlotRequest(slotIndex: desc.slotIndex, generation: desc.generation)
+            let pkt = VTPacket(msgType: VT_MSG_RELEASE_INPUT_SLOT, streamID: header.streamID, payload: rel.serialize())
+            _ = client.send(pkt.serialize())
+        }
+        guard updated, let encoder, let queue, let shmPool = sharedMemoryPool else {
+            releaseInputSlot()
+            _ = sendAck(msgType: VT_MSG_ERROR, streamID: header.streamID, status: VT_STATUS_ERR_STREAM_NOT_FOUND, on: client)
+            return
+        }
+
+        let streamID = header.streamID
+        let ptsUs = header.ptsUs
+        let flags = header.flags
+        let pixelFormat: VTEncoderInputPixelFormat =
+            (flags & VT_FLAG_PIXEL_BGRA.rawValue) != 0 ? .bgra :
+            ((flags & VT_FLAG_PIXEL_RGBA.rawValue) != 0 ? .rgba : .nv12)
+
+        queue.async { [weak self, weak client] in
+            guard let self, let client else {
+                releaseInputSlot()
+                return
+            }
+            let status: VTStatus = shmPool.withEncodeSlotBytes(
+                slotIndex: desc.slotIndex,
+                byteOffset: desc.byteOffset,
+                byteLength: desc.byteLength
+            ) { rawBytes in
+                encoder.encodeFrame(
+                    bytes: rawBytes,
+                    width: desc.width,
+                    height: desc.height,
+                    strideY: desc.strideY,
+                    strideUV: desc.strideUV,
+                    pixelFormat: pixelFormat,
+                    ptsUs: ptsUs,
+                    flags: flags
+                )
+            } ?? VT_STATUS_ERR_INVALID_PARAM
+
+            releaseInputSlot()
+            if status != VT_STATUS_OK {
+                _ = self.sendAck(msgType: VT_MSG_ERROR, streamID: streamID, status: status, on: client)
+            }
+        }
+    }
+
+    private func handleEncodeConfig(header: VTHeader, payload: Data, on client: ClientConnection) {
+        guard let cfg = VTEncodeConfigUpdate.deserialize(from: payload) else {
+            _ = sendAck(msgType: VT_MSG_ERROR, streamID: header.streamID, status: VT_STATUS_ERR_PROTOCOL, on: client)
+            return
+        }
+        var encoder: VTEncoderSession?
+        var queue: DispatchQueue?
+        let exists = client.updateStream(id: header.streamID) { session in
+            encoder = session.encoder
+            queue = session.decodeQueue
+        }
+        guard exists, let encoder, let queue else { return }
+        queue.async {
+            encoder.updateConfig(
+                bitrateBps: (cfg.updateMask & VT_ENC_CFG_BITRATE.rawValue) != 0 ? cfg.bitrateBps : nil,
+                fpsNum: (cfg.updateMask & VT_ENC_CFG_FPS.rawValue) != 0 ? cfg.fpsNum : nil,
+                keyframeIntervalFrames: (cfg.updateMask & VT_ENC_CFG_KEYFRAME_INT.rawValue) != 0 ? cfg.keyframeIntervalFrames : nil
+            )
+        }
     }
 
     private func handleCSDData(header: VTHeader, payload: Data, on client: ClientConnection) {
@@ -494,11 +654,13 @@ final class VideoToolboxBridge: @unchecked Sendable {
     private func handleInputFrame(header: VTHeader, payload: Data, on client: ClientConnection) {
         var echoSession = false
         var decoder: VTDecoderSession?
+        var encoder: VTEncoderSession?
         var queue: DispatchQueue?
         let updated = client.updateStream(id: header.streamID) { session in
             session.framesReceived += 1
             echoSession = session.isEcho
             decoder = session.decoder
+            encoder = session.encoder
             queue = session.decodeQueue
         }
         guard updated else {
@@ -526,6 +688,47 @@ final class VideoToolboxBridge: @unchecked Sendable {
                     _ = self.sendAck(msgType: VT_MSG_ERROR, streamID: streamID, status: status, on: client)
                 }
             }
+        } else if let encoder, let queue {
+            let streamID = header.streamID
+            let ptsUs = header.ptsUs
+            let flags = header.flags
+            let pixelFormat: VTEncoderInputPixelFormat =
+                (flags & VT_FLAG_PIXEL_BGRA.rawValue) != 0 ? .bgra :
+                ((flags & VT_FLAG_PIXEL_RGBA.rawValue) != 0 ? .rgba : .nv12)
+            queue.async { [weak self, weak client] in
+                guard let self, let client else { return }
+                let status: VTStatus
+                if payload.isEmpty {
+                    status = (flags & VT_FLAG_EOS.rawValue) != 0 ? encoder.drain() : VT_STATUS_ERR_INVALID_PARAM
+                } else if payload.count >= VTProtocolConstants.outputFrameHeaderSize {
+                    status = payload.withUnsafeBytes { raw in
+                        guard let base = raw.baseAddress else { return VT_STATUS_ERR_INVALID_PARAM }
+                        let width = raw.loadUnaligned(fromByteOffset: 0, as: UInt32.self).littleEndian
+                        let height = raw.loadUnaligned(fromByteOffset: 4, as: UInt32.self).littleEndian
+                        let strideY = raw.loadUnaligned(fromByteOffset: 8, as: UInt32.self).littleEndian
+                        let strideUV = raw.loadUnaligned(fromByteOffset: 12, as: UInt32.self).littleEndian
+                        let frameBytes = UnsafeRawBufferPointer(
+                            start: base.advanced(by: VTProtocolConstants.outputFrameHeaderSize),
+                            count: payload.count - VTProtocolConstants.outputFrameHeaderSize
+                        )
+                        return encoder.encodeFrame(
+                            bytes: frameBytes,
+                            width: width,
+                            height: height,
+                            strideY: strideY,
+                            strideUV: strideUV,
+                            pixelFormat: pixelFormat,
+                            ptsUs: ptsUs,
+                            flags: flags
+                        )
+                    }
+                } else {
+                    status = VT_STATUS_ERR_PROTOCOL
+                }
+                if status != VT_STATUS_OK {
+                    _ = self.sendAck(msgType: VT_MSG_ERROR, streamID: streamID, status: status, on: client)
+                }
+            }
         } else {
             _ = sendAck(msgType: VT_MSG_ERROR, streamID: header.streamID, status: VT_STATUS_ERR_UNSUPPORTED, on: client)
         }
@@ -533,9 +736,11 @@ final class VideoToolboxBridge: @unchecked Sendable {
 
     private func handleFlush(header: VTHeader, on client: ClientConnection) {
         var decoder: VTDecoderSession?
+        var encoder: VTEncoderSession?
         var queue: DispatchQueue?
         let exists = client.updateStream(id: header.streamID) { session in
             decoder = session.decoder
+            encoder = session.encoder
             queue = session.decodeQueue
         }
         guard exists else {
@@ -554,6 +759,13 @@ final class VideoToolboxBridge: @unchecked Sendable {
                 self.sharedMemoryPool?.releaseAllSlots(forStreamID: streamID)
                 _ = self.sendAck(msgType: VT_MSG_FLUSH_ACK, streamID: streamID, status: VT_STATUS_OK, on: client)
             }
+        } else if let encoder, let queue {
+            encoder.flush()
+            queue.async { [weak self, weak client] in
+                guard let self, let client else { return }
+                encoder.flush()
+                _ = self.sendAck(msgType: VT_MSG_FLUSH_ACK, streamID: streamID, status: VT_STATUS_OK, on: client)
+            }
         } else {
             _ = sendAck(msgType: VT_MSG_FLUSH_ACK, streamID: streamID, status: VT_STATUS_OK, on: client)
         }
@@ -562,6 +774,7 @@ final class VideoToolboxBridge: @unchecked Sendable {
     private func handleCloseStream(header: VTHeader, on client: ClientConnection) {
         if let removed = client.removeStream(id: header.streamID) {
             removed.decoder?.invalidate()
+            removed.encoder?.invalidate()
             let streamID = header.streamID
             removed.decodeQueue.async { [weak self] in
                 self?.sharedMemoryPool?.releaseAllSlots(forStreamID: streamID)
@@ -695,6 +908,7 @@ private final class ClientConnection: @unchecked Sendable {
 
         for session in removedSessions {
             session.decoder?.invalidate()
+            session.encoder?.invalidate()
         }
         if shouldClose {
             Darwin.shutdown(fd, SHUT_RDWR)

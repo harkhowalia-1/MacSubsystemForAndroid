@@ -74,4 +74,35 @@
             <Limit name="measured-frame-rate-3840x2160" range="60-120" />
         </MediaCodec>
     </Decoders>
+    <Encoders>
+        <MediaCodec name="c2.mas.avc.encoder" type="video/avc">
+            <Limit name="size" min="64x64" max="4096x2160" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="block-count" range="16-32400" />
+            <Limit name="blocks-per-second" range="1-2073600" />
+            <Limit name="bitrate" range="100000-120000000" />
+            <Limit name="frame-rate" range="1-120" />
+            <Limit name="concurrent-instances" max="16" />
+            <Feature name="bitrate-modes" value="VBR,CBR" />
+            <Limit name="measured-frame-rate-1280x720" range="120-240" />
+            <Limit name="measured-frame-rate-1920x1080" range="60-180" />
+            <Limit name="measured-frame-rate-3840x2160" range="60-120" />
+        </MediaCodec>
+
+        <MediaCodec name="c2.mas.hevc.encoder" type="video/hevc">
+            <Limit name="size" min="64x64" max="4096x2160" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="block-count" range="16-32400" />
+            <Limit name="blocks-per-second" range="1-2073600" />
+            <Limit name="bitrate" range="100000-120000000" />
+            <Limit name="frame-rate" range="1-120" />
+            <Limit name="concurrent-instances" max="16" />
+            <Feature name="bitrate-modes" value="VBR,CBR" />
+            <Limit name="measured-frame-rate-1280x720" range="120-240" />
+            <Limit name="measured-frame-rate-1920x1080" range="60-180" />
+            <Limit name="measured-frame-rate-3840x2160" range="60-120" />
+        </MediaCodec>
+    </Encoders>
 </MediaCodecs>

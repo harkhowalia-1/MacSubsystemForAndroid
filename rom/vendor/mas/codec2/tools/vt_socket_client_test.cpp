@@ -14,6 +14,7 @@
  */
 
 #include "NV12PlaneCopy.h"
+#include "RawFramePacker.h"
 #include "VTSocketClient.h"
 #include "VTWorkTracker.h"
 
@@ -409,6 +410,97 @@ void testBridgeIntegration(const std::string& sock_path,
         check(done, "Timed out waiting for post-flush decoded frames");
         client.closeStream(sid);
         std::printf("[PASS] AT-3.3 (rapid flush/seek): 20 consecutive flushes + clean 24-frame recovery, 0 deadlocks\n");
+    }
+
+    // 4. RawFramePacker unit test (I420 -> NV12, RGBA -> BGRA NEON swizzle)
+    {
+        constexpr uint32_t w = 64, h = 32;
+        std::vector<uint8_t> rgba(w * h * 4u);
+        for (uint32_t i = 0; i < w * h; ++i) {
+            rgba[i * 4u + 0] = 0x11;  // R
+            rgba[i * 4u + 1] = 0x22;  // G
+            rgba[i * 4u + 2] = 0x33;  // B
+            rgba[i * 4u + 3] = 0xFF;  // A
+        }
+        PackedRawFrame packed;
+        check(packRGBAToEncoderInput(rgba.data(), static_cast<int32_t>(w * 4u),
+                                     w, h, false, VT_SHM_DEFAULT_SLOT_SIZE, &packed),
+              "packRGBAToEncoderInput failed");
+        check(packed.pixel_flag == VT_FLAG_PIXEL_BGRA, "Expected BGRA pixel flag");
+        check(packed.data[0] == 0x33 && packed.data[1] == 0x22 &&
+              packed.data[2] == 0x11 && packed.data[3] == 0xFF,
+              "RGBA -> BGRA channel swap mismatch");
+        std::printf("[PASS] RawFramePacker (NEON RGBA->BGRA swizzle)\n");
+    }
+
+    // 5. End-to-end hardware encoding over VTSocketClient + SHM encode ring (H.264 scrcpy BGRA + HEVC NV12)
+    {
+        auto run_encoder_test = [&](uint32_t fourcc, uint32_t w, uint32_t h, bool use_bgra, int frames) {
+            std::mutex mu;
+            std::condition_variable cv;
+            size_t csd_count = 0;
+            size_t frame_count = 0;
+            size_t keyframe_count = 0;
+            std::atomic<int> errors{0};
+
+            VTStreamCallbacks cbs;
+            cbs.on_encoded_bitstream = [&](VTEncodedOutputPacket&& pkt) {
+                check(!pkt.data.empty(), "Encoded bitstream packet should not be empty");
+                // Verify Annex-B 4-byte start code 00 00 00 01
+                check(pkt.data.size() >= 5 &&
+                      pkt.data[0] == 0 && pkt.data[1] == 0 && pkt.data[2] == 0 && pkt.data[3] == 1,
+                      "Encoded packet must start with Annex-B start code");
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    if ((pkt.flags & VT_FLAG_CSD) != 0) {
+                        csd_count += 1;
+                    } else {
+                        frame_count += 1;
+                        if ((pkt.flags & VT_FLAG_KEYFRAME) != 0) keyframe_count += 1;
+                    }
+                }
+                cv.notify_all();
+            };
+            cbs.on_error = [&](VTStatus) { errors.fetch_add(1); };
+
+            uint32_t sid = 0;
+            check(client.openEncoderStream(fourcc, w, h, 8000000, 60, 30, 0,
+                                           std::move(cbs), &sid, 3000) == VT_STATUS_OK,
+                  "openEncoderStream failed");
+            if (!shm_path.empty()) {
+                check(client.hasEncodeSharedMemory(), "Expected writable encode SHM ring");
+            }
+
+            std::vector<uint8_t> buf(use_bgra ? (w * h * 4u) : (w * h * 3u / 2u), 0x55);
+            for (int i = 0; i < frames; ++i) {
+                buf[0] = static_cast<uint8_t>(i * 13);
+                uint32_t flags = use_bgra ? VT_FLAG_PIXEL_BGRA : VT_FLAG_NONE;
+                if (i == frames / 2) flags |= VT_FLAG_KEYFRAME;
+                if (i == frames - 1) flags |= VT_FLAG_EOS;
+                check(client.sendRawInputFrame(sid, buf.data(), buf.size(),
+                                               w, h, use_bgra ? (w * 4u) : w,
+                                               use_bgra ? 0u : w,
+                                               static_cast<int64_t>(i) * 16666LL,
+                                               flags) == VT_STATUS_OK,
+                      "sendRawInputFrame failed");
+            }
+
+            std::unique_lock<std::mutex> lk(mu);
+            bool done = cv.wait_for(lk, std::chrono::seconds(10),
+                                    [&] { return static_cast<int>(frame_count) >= frames; });
+            check(done, "Timed out waiting for all encoded bitstream frames");
+            check(errors.load() == 0, "Unexpected async encode errors");
+            check(csd_count >= 1, "Expected Annex-B CSD packet from encoder");
+            check(keyframe_count >= 2, "Expected initial + forced IDR keyframes");
+            client.closeStream(sid);
+        };
+
+        // scrcpy-sized 1496x800 BGRA H.264 encode (tests >4 encode frames reusing 4 SHM slots!)
+        run_encoder_test(VT_CODEC_AVC1, 1496, 800, true, 12);
+        // 1280x720 NV12 HEVC encode
+        run_encoder_test(VT_CODEC_HVC1, 1280, 720, false, 12);
+        std::printf("[PASS] Hardware encode (%s): H.264 1496x800 BGRA (12f) + HEVC 1280x720 NV12 (12f), SHM slot reuse verified\n",
+                    shm_path.empty() ? "inline" : "zero-copy SHM");
     }
 
     client.disconnect();

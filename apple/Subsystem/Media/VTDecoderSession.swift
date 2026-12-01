@@ -67,8 +67,24 @@ enum VTCapabilities {
         }
     }
 
-    /// Probes the current Apple Silicon host for hardware decode support across
-    /// H.264, HEVC, VP9, and AV1, returning a `VTCapabilityFlags` bitmask.
+    private static let encoderHardwareMaskOnce: UInt32 = {
+        var mask: UInt32 = VT_CAP_NONE.rawValue
+        var list: CFArray?
+        if VTCopyVideoEncoderList(nil, &list) == noErr, let entries = list as? [[CFString: Any]] {
+            for entry in entries {
+                let isHW = (entry[kVTVideoEncoderList_IsHardwareAccelerated] as? Bool) ?? false
+                guard isHW, let codecNum = entry[kVTVideoEncoderList_CodecType] as? NSNumber else { continue }
+                let codecType = CMVideoCodecType(codecNum.uint32Value)
+                if codecType == kCMVideoCodecType_H264 { mask |= VT_CAP_ENC_AVC1.rawValue }
+                if codecType == kCMVideoCodecType_HEVC { mask |= VT_CAP_ENC_HVC1.rawValue }
+            }
+        }
+        return mask
+    }()
+
+    /// Probes the current Apple Silicon host for hardware decode (H.264, HEVC,
+    /// VP9, AV1) and hardware encode (H.264, HEVC) support, returning a
+    /// `VTCapabilityFlags` bitmask.
     static func hostHardwareCodecMask() -> UInt32 {
         registerSupplementalDecoders()
         var mask: UInt32 = VT_CAP_NONE.rawValue
@@ -76,7 +92,14 @@ enum VTCapabilities {
         if VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) { mask |= VT_CAP_HVC1.rawValue }
         if VTIsHardwareDecodeSupported(kCMVideoCodecType_VP9) { mask |= VT_CAP_VP09.rawValue }
         if VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) { mask |= VT_CAP_AV01.rawValue }
+        mask |= encoderHardwareMaskOnce
         return mask
+    }
+
+    /// Returns true if hardware encoding for `fourCC` is supported by the host.
+    static func isHardwareEncodeSupported(fourCC: UInt32) -> Bool {
+        guard let codec = VTEncoderCodec(fourCC: fourCC) else { return false }
+        return (encoderHardwareMaskOnce & codec.capabilityBit) != 0
     }
 
     /// Returns true if the codec is implemented in the decoder engine AND supported

@@ -24,7 +24,7 @@ std::shared_ptr<C2ComponentStore> CreateMasComponentStore();
 }  // namespace android
 
 int main(int /*argc*/, char** /*argv*/) {
-    ALOGI("Starting vendor.mas.media.c2@1.0-service (VideoToolbox hardware decoders)...");
+    ALOGI("Starting vendor.mas.media.c2@1.0-service (VideoToolbox hardware decoders & encoders)...");
 
     ABinderProcess_setThreadPoolMaxThreadCount(16);
     ABinderProcess_startThreadPool();

@@ -25,6 +25,7 @@ cc_binary {
     vintf_fragments: ["vendor.mas.media.c2.xml"],
     srcs: [
         "C2MasVideoDec.cpp",
+        "C2MasVideoEnc.cpp",
         "C2MasComponentStore.cpp",
         "service.cpp",
     ],

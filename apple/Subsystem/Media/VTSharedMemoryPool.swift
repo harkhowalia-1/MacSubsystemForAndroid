@@ -45,7 +45,8 @@ final class VTSharedMemoryPool: @unchecked Sendable {
     }
 
     static let defaultRegionSize = Int(VT_SHM_REGION_SIZE)       // 256 MiB (power-of-2 BAR2)
-    static let defaultSlotCount = Int(VT_SHM_DEFAULT_SLOTS)      // 16 slots
+    static let defaultSlotCount = Int(VT_SHM_DEFAULT_SLOTS)      // 16 total slots (12 decode + 4 encode)
+    static let defaultEncodeSlotCount = Int(VT_SHM_DEFAULT_ENC_SLOTS) // 4 guest->host encode input slots
     static let defaultSlotSize = Int(VT_SHM_DEFAULT_SLOT_SIZE)   // 15 MiB per slot (fits 4K NV12)
 
     static var fileURL: URL {
@@ -56,6 +57,9 @@ final class VTSharedMemoryPool: @unchecked Sendable {
     let regionSize: Int
     let dataOffset: Int
     let slotCount: Int
+    let decodeSlotCount: Int
+    let encodeSlotStart: Int
+    let encodeSlotCount: Int
     let slotSize: Int
 
     private static let logger = Logger(subsystem: "io.github.harkhowalia1.msa", category: "VTSharedMemoryPool")
@@ -80,10 +84,13 @@ final class VTSharedMemoryPool: @unchecked Sendable {
         fileURL: URL = VTSharedMemoryPool.fileURL,
         regionSize: Int = VTSharedMemoryPool.defaultRegionSize,
         slotCount: Int = VTSharedMemoryPool.defaultSlotCount,
-        slotSize: Int = VTSharedMemoryPool.defaultSlotSize
+        slotSize: Int = VTSharedMemoryPool.defaultSlotSize,
+        encodeSlotCount: Int? = nil
     ) throws {
         let headerOffset = Int(VT_SHM_HEADER_SIZE)
-        guard slotCount > 0, slotSize > 0, headerOffset + slotCount * slotSize <= regionSize else {
+        let encCount = encodeSlotCount ?? (slotCount >= 8 ? VTSharedMemoryPool.defaultEncodeSlotCount : 0)
+        guard slotCount > 0, slotSize > 0, encCount >= 0, encCount < slotCount,
+              headerOffset + slotCount * slotSize <= regionSize else {
             throw PoolError.invalidGeometry
         }
 
@@ -91,11 +98,14 @@ final class VTSharedMemoryPool: @unchecked Sendable {
         self.regionSize = regionSize
         self.dataOffset = headerOffset
         self.slotCount = slotCount
+        self.decodeSlotCount = slotCount - encCount
+        self.encodeSlotStart = slotCount - encCount
+        self.encodeSlotCount = encCount
         self.slotSize = slotSize
-        self.slotInUse = [Bool](repeating: false, count: slotCount)
-        self.slotGeneration = [UInt32](repeating: 0, count: slotCount)
-        self.slotOwnerStream = [UInt32](repeating: 0, count: slotCount)
-        self.slotAcquiredAtNs = [UInt64](repeating: 0, count: slotCount)
+        self.slotInUse = [Bool](repeating: false, count: decodeSlotCount)
+        self.slotGeneration = [UInt32](repeating: 0, count: decodeSlotCount)
+        self.slotOwnerStream = [UInt32](repeating: 0, count: decodeSlotCount)
+        self.slotAcquiredAtNs = [UInt64](repeating: 0, count: decodeSlotCount)
 
         let parent = fileURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
@@ -157,15 +167,15 @@ final class VTSharedMemoryPool: @unchecked Sendable {
 
         let deadline = Date().addingTimeInterval(waitTimeout)
         while !closed, let base = baseAddress {
-            for offset in 0..<slotCount {
-                let idx = (nextCursor + offset) % slotCount
+            for offset in 0..<decodeSlotCount {
+                let idx = (nextCursor + offset) % decodeSlotCount
                 if !slotInUse[idx] {
                     slotInUse[idx] = true
                     slotGeneration[idx] &+= 1
                     if slotGeneration[idx] == 0 { slotGeneration[idx] = 1 }
                     slotOwnerStream[idx] = streamID
                     slotAcquiredAtNs[idx] = DispatchTime.now().uptimeNanoseconds
-                    nextCursor = (idx + 1) % slotCount
+                    nextCursor = (idx + 1) % decodeSlotCount
 
                     activeSlots += 1
                     if activeSlots > peakSlots { peakSlots = activeSlots }
@@ -191,11 +201,40 @@ final class VTSharedMemoryPool: @unchecked Sendable {
         return nil
     }
 
+    /// Returns a bounds-checked read-only view of a guest-written encode input slot.
+    func withEncodeSlotBytes<R>(
+        slotIndex: UInt32,
+        byteOffset: UInt32,
+        byteLength: UInt32,
+        _ body: (UnsafeRawBufferPointer) -> R
+    ) -> R? {
+        let idx = Int(slotIndex)
+        let off = Int(byteOffset)
+        let len = Int(byteLength)
+        guard encodeSlotCount > 0,
+              idx >= encodeSlotStart, idx < slotCount,
+              len > 0, len <= slotSize else {
+            return nil
+        }
+        let expectedOffset = dataOffset + idx * slotSize
+        guard off == expectedOffset, off + len <= regionSize else {
+            return nil
+        }
+        condition.lock()
+        guard !closed, let base = baseAddress else {
+            condition.unlock()
+            return nil
+        }
+        let ptr = UnsafeRawBufferPointer(start: base.advanced(by: off), count: len)
+        condition.unlock()
+        return body(ptr)
+    }
+
     /// Returns the host uptime timestamp (nanoseconds) when `slotIndex` was acquired
     /// (for accurate host-to-guest transfer latency measurement).
     func acquiredTimestampNs(forSlot index: UInt32) -> UInt64 {
         let idx = Int(index)
-        guard idx >= 0, idx < slotCount else { return 0 }
+        guard idx >= 0, idx < decodeSlotCount else { return 0 }
         condition.lock()
         defer { condition.unlock() }
         return slotAcquiredAtNs[idx]
@@ -204,7 +243,7 @@ final class VTSharedMemoryPool: @unchecked Sendable {
     /// Releases a previously acquired slot after the guest finishes reading it.
     func releaseSlot(index: UInt32, generation: UInt32) {
         let idx = Int(index)
-        guard idx >= 0, idx < slotCount else { return }
+        guard idx >= 0, idx < decodeSlotCount else { return }
 
         condition.lock()
         if slotInUse[idx] && (generation == 0 || slotGeneration[idx] == generation) {
@@ -220,7 +259,7 @@ final class VTSharedMemoryPool: @unchecked Sendable {
     func releaseAllSlots(forStreamID streamID: UInt32) {
         condition.lock()
         var releasedAny = false
-        for idx in 0..<slotCount where slotInUse[idx] && slotOwnerStream[idx] == streamID {
+        for idx in 0..<decodeSlotCount where slotInUse[idx] && slotOwnerStream[idx] == streamID {
             slotInUse[idx] = false
             slotOwnerStream[idx] = 0
             activeSlots = max(0, activeSlots - 1)
@@ -235,7 +274,7 @@ final class VTSharedMemoryPool: @unchecked Sendable {
     /// Releases every slot in the pool (called when a client connection closes).
     func releaseAllSlots() {
         condition.lock()
-        for idx in 0..<slotCount {
+        for idx in 0..<decodeSlotCount {
             slotInUse[idx] = false
             slotOwnerStream[idx] = 0
         }
@@ -279,6 +318,8 @@ final class VTSharedMemoryPool: @unchecked Sendable {
         header.data_offset = UInt32(dataOffset).littleEndian
         header.slot_count = UInt32(slotCount).littleEndian
         header.slot_size = UInt32(slotSize).littleEndian
+        header.encode_slot_start = UInt32(encodeSlotStart).littleEndian
+        header.encode_slot_count = UInt32(encodeSlotCount).littleEndian
         Swift.withUnsafeBytes(of: &header) { raw in
             base.copyMemory(from: raw.baseAddress!, byteCount: raw.count)
         }

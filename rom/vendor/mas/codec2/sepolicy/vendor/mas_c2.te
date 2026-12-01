@@ -11,9 +11,9 @@ init_daemon_domain(vendor_mas_media_c2)
 hal_server_domain(vendor_mas_media_c2, hal_codec2)
 
 # Grant vendor_mas_media_c2 read/write access to /dev/vport*, /dev/virtio-ports/*,
-# and read-only O_DIRECT access to NVDIMM /dev/block/pmem0 shared memory.
+# and read/write O_DIRECT access to NVDIMM /dev/block/pmem0 shared memory (decode + encode rings).
 allow vendor_mas_media_c2 mas_vt_device:chr_file rw_file_perms;
-allow vendor_mas_media_c2 mas_vt_device:blk_file r_file_perms;
+allow vendor_mas_media_c2 mas_vt_device:blk_file rw_file_perms;
 allow vendor_mas_media_c2 mas_vt_device:dir r_dir_perms;
 allow vendor_mas_media_c2 mas_vt_device:lnk_file read;
 allow vendor_mas_media_c2 block_device:dir search;
@@ -22,8 +22,9 @@ allow vendor_mas_media_c2 sysfs:file { r_file_perms map };
 allow vendor_mas_media_c2 sysfs_gpu:dir r_dir_perms;
 allow vendor_mas_media_c2 sysfs_gpu:file r_file_perms;
 
-# Gralloc / DMA-BUF / ION graphic buffer allocation & minigbm mapping for C2GraphicBlock NV12 output
+# Gralloc / DMA-BUF / ION graphic & linear buffer allocation (decoder NV12 + encoder bitstream)
 hal_client_domain(vendor_mas_media_c2, hal_graphics_allocator)
+allow vendor_mas_media_c2 dmabuf_heap_device:dir r_dir_perms;
 allow vendor_mas_media_c2 dmabuf_system_heap_device:chr_file r_file_perms;
 get_prop(vendor_mas_media_c2, vendor_minigbm_prop)
 allow vendor_mas_media_c2 gpu_device:dir r_dir_perms;
