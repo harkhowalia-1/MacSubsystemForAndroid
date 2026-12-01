@@ -22,6 +22,26 @@
 import Foundation
 
 final class ScrcpySession: @unchecked Sendable {
+    enum VideoCodec: String, CaseIterable {
+        case h264 = "h264"
+        case h265 = "h265"
+
+        var scrcpyFourCC: UInt32 {
+            switch self {
+            case .h264: return 0x6832_3634 // "h264"
+            case .h265: return 0x6832_3635 // "h265"
+            }
+        }
+
+        init?(scrcpyFourCC: UInt32) {
+            switch scrcpyFourCC {
+            case 0x6832_3634: self = .h264
+            case 0x6832_3635: self = .h265
+            default: return nil
+            }
+        }
+    }
+
     struct Configuration {
         var package: String
         var width: Int
@@ -29,6 +49,7 @@ final class ScrcpySession: @unchecked Sendable {
         var dpi: Int
         var maxFPS: Int = 60
         var bitRate: Int = 12_000_000
+        var videoCodec: VideoCodec = .h264
         var showSoftKeyboard = false
         var serverPath = "/data/local/tmp/msa-scrcpy-server.jar"
     }
@@ -45,6 +66,7 @@ final class ScrcpySession: @unchecked Sendable {
     }
 
     // Callbacks, called on the session's reader threads.
+    var onVideoCodec: ((VideoCodec) -> Void)?
     var onVideoSize: ((Int, Int) -> Void)?
     var onVideoPacket: ((_ data: Data, _ isConfig: Bool, _ isKeyFrame: Bool, _ pts: UInt64) -> Void)?
     var onClipboard: ((String) -> Void)?
@@ -61,6 +83,7 @@ final class ScrcpySession: @unchecked Sendable {
     private let lock = NSLock()
     private var serverLog = ""
 
+    private(set) var negotiatedCodec: VideoCodec = .h264
     private(set) var frameSize: (width: Int, height: Int) = (0, 0)
 
     init(connection: ADBConnection, configuration: Configuration) {
@@ -78,7 +101,7 @@ final class ScrcpySession: @unchecked Sendable {
             "log_level=info",
             "tunnel_forward=true",
             "audio=false",
-            "video_codec=h264",
+            "video_codec=\(configuration.videoCodec.rawValue)",
             "new_display=\(configuration.width)x\(configuration.height)/\(configuration.dpi)",
             "flex_display=true",
             "vd_system_decorations=false",
@@ -118,8 +141,10 @@ final class ScrcpySession: @unchecked Sendable {
         // The server sends the device name only once every socket is connected.
         controlStream = try connection.openStream("localabstract:\(socketName)", timeout: 5)
         _ = try video.readExactly(64, timeout: 10)      // device name
-        let codec = try video.readExactly(4, timeout: 30).be32(0)
-        guard codec == 0x6832_3634 else { throw Failure.codec(codec) } // "h264"
+        let codecID = try video.readExactly(4, timeout: 30).be32(0)
+        guard let codec = VideoCodec(scrcpyFourCC: codecID) else { throw Failure.codec(codecID) }
+        negotiatedCodec = codec
+        onVideoCodec?(codec)
 
         startVideoReader(video)
         if let control = controlStream { startDeviceMessageReader(control) }

@@ -1,0 +1,6 @@
+# Mac Android Subsystem - ueventd permissions for the VideoToolbox virtio-serial
+# port and NVDIMM zero-copy shared-memory block device.
+/dev/vport0p*             0660   mediacodec system
+/dev/vport*p*             0660   mediacodec system
+/dev/block/pmem*          0660   mediacodec system
+/dev/pmem*                0660   mediacodec system

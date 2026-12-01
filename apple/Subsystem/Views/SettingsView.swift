@@ -614,7 +614,12 @@ struct AdvancedSettingsView: View {
                     .frame(maxWidth: 260)
                 }
                 Toggle("Show Android's on-screen keyboard", isOn: $settings.showSoftKeyboard)
-                Text("Both apply to app windows opened from now on.")
+                Picker("Streaming codec", selection: $settings.scrcpyVideoCodec) {
+                    Text("Automatic (HEVC if available)").tag("auto")
+                    Text("H.264").tag("h264")
+                    Text("HEVC (H.265)").tag("h265")
+                }
+                Text("Applies to app windows opened from now on.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } header: {

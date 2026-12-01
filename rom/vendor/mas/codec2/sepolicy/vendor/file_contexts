@@ -1,0 +1,7 @@
+# Mac Android Subsystem - VideoToolbox virtio-serial port, HAL service & helper contexts.
+/dev/vport[0-9]+p[0-9]+                                  u:object_r:mas_vt_device:s0
+/dev/virtio-ports(/.*)?                                  u:object_r:mas_vt_device:s0
+/dev/block/pmem[0-9]+                                    u:object_r:mas_vt_device:s0
+/vendor/bin/hw/vendor\.mas\.media\.c2@1\.0-service       u:object_r:vendor_mas_media_c2_exec:s0
+/vendor/bin/init\.mas\.vt-ports\.sh                      u:object_r:vendor_mas_vt_init_exec:s0
+/vendor/bin/vt_ping_test                                 u:object_r:vendor_file:s0
