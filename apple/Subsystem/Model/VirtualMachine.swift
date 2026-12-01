@@ -178,14 +178,15 @@ final class VirtualMachine: @unchecked Sendable {
         // QEMU's Core Audio backend can't record (max_voices_in = 0); SDL can, and plays too.
         let recording = c.microphone && hasSDLAudio
         let shmFileExists = FileManager.default.fileExists(atPath: VTSharedMemoryPool.fileURL.path)
+        let dispShmExists = FileManager.default.fileExists(atPath: MASDisplayShmPool.fileURL.path)
         let useIvshmem = hasIvshmemPlain && shmFileExists
-        let useNvdimm = !useIvshmem && hasNvdimm && shmFileExists
+        let useNvdimm = !useIvshmem && hasNvdimm && (shmFileExists || dispShmExists)
         // LineageOS 24's arm64 kernel enables CONFIG_OF_PMEM (Device Tree) rather than
         // CONFIG_ACPI_NFIT, so booting QEMU virt with `nvdimm=on,acpi=off` exposes the
-        // 256 MiB shared memory pool as `/dev/block/pmem0` (~2.9 GB/s O_DIRECT).
+        // VideoToolbox and Display shared memory pools as `/dev/block/pmem0` / `pmem1`.
         let machineArg = useNvdimm ? "virt,nvdimm=on,acpi=off" : "virt"
         let memoryArg = useNvdimm
-            ? "\(c.memoryMB)M,slots=2,maxmem=\(c.memoryMB + 512)M"
+            ? "\(c.memoryMB)M,slots=3,maxmem=\(c.memoryMB + 768)M"
             : "\(c.memoryMB)"
         var args: [String] = [
             "-name", AppConfig.displayName,
@@ -217,10 +218,12 @@ final class VirtualMachine: @unchecked Sendable {
             // Lets the performance modes hand unused memory back to macOS while Android runs.
             "-device", "virtio-balloon-pci,deflate-on-oom=on",
             "-qmp", "unix:\(QMPClient.socketURL.path),server=on,wait=off",
-            // Virtio-serial channel for the VideoToolbox hardware MediaCodec bridge.
+            // Virtio-serial channels for VideoToolbox MediaCodec and raw SHM display streaming.
             "-device", "virtio-serial-pci,id=virtio-serial0",
             "-chardev", "socket,id=vt_chardev,path=\(Self.smbios(VideoToolboxBridge.socketURL.path)),server=off,reconnect-ms=500",
             "-device", "virtserialport,bus=virtio-serial0.0,chardev=vt_chardev,name=\(VTProtocolConstants.virtioPortName)",
+            "-chardev", "socket,id=disp_chardev,path=\(Self.smbios(MASDisplayBridge.guestSocketURL.path)),server=off,reconnect-ms=500",
+            "-device", "virtserialport,bus=virtio-serial0.0,chardev=disp_chardev,name=\(MASDisplayConstants.virtioPortName)",
             "-serial", "file:\(consoleURL.path)",
         ]
         if useIvshmem {
@@ -229,10 +232,18 @@ final class VirtualMachine: @unchecked Sendable {
                 "-device", "ivshmem-plain,memdev=vt_shm",
             ]
         } else if useNvdimm {
-            args += [
-                "-object", "memory-backend-file,id=vt_shm,share=on,mem-path=\(Self.smbios(VTSharedMemoryPool.fileURL.path)),size=\(VTSharedMemoryPool.defaultRegionSize)",
-                "-device", "nvdimm,id=nvdimm0,memdev=vt_shm",
-            ]
+            if shmFileExists {
+                args += [
+                    "-object", "memory-backend-file,id=vt_shm,share=on,mem-path=\(Self.smbios(VTSharedMemoryPool.fileURL.path)),size=\(VTSharedMemoryPool.defaultRegionSize)",
+                    "-device", "nvdimm,id=nvdimm0,memdev=vt_shm",
+                ]
+            }
+            if dispShmExists {
+                args += [
+                    "-object", "memory-backend-file,id=disp_shm,share=on,mem-path=\(Self.smbios(MASDisplayShmPool.fileURL.path)),size=\(MASDisplayConstants.shmRegionSize)",
+                    "-device", "nvdimm,id=nvdimm1,memdev=disp_shm",
+                ]
+            }
         }
         args += [
             "-audiodev", recording ? "sdl,id=audio0" : "coreaudio,id=audio0",

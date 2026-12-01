@@ -12,13 +12,15 @@ import AppKit
 import AVFoundation
 
 final class AndroidDisplayView: NSView {
-    weak var session: ScrcpySession?
+    weak var session: (any AndroidWindowSession)?
     /// Size of the Android frame in pixels; input coordinates are scaled to it.
     var frameSize = CGSize(width: 1, height: 1)
     /// Called when the view's pixel size settles after a resize.
     var onPixelSizeChange: ((Int, Int) -> Void)?
 
     let displayLayer = AVSampleBufferDisplayLayer()
+    let metalRenderer = MetalDisplayRenderer()
+    private var usingMetal = false
     private var trackingArea: NSTrackingArea?
     private var buttons: UInt32 = 0
     private var resizeWork: DispatchWorkItem?
@@ -32,6 +34,12 @@ final class AndroidDisplayView: NSView {
         displayLayer.frame = bounds
         displayLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
         layer?.addSublayer(displayLayer)
+        if let metalLayer = metalRenderer?.layer {
+            metalLayer.frame = bounds
+            metalLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+            metalLayer.isHidden = true
+            layer?.addSublayer(metalLayer)
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
@@ -41,6 +49,32 @@ final class AndroidDisplayView: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     // MARK: Video
+
+    func setUseMetalRenderer(_ enabled: Bool) {
+        let active = enabled && metalRenderer != nil
+        usingMetal = active
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        displayLayer.isHidden = active
+        metalRenderer?.layer.isHidden = !active
+        if active {
+            let scale = window?.backingScaleFactor ?? 2
+            metalRenderer?.updateDrawableSize(bounds: bounds, scale: scale)
+        }
+        CATransaction.commit()
+    }
+
+    func renderShmFrame(_ frame: MASDisplayFrameShm, pool: MASDisplayShmPool, onSlotDone: @escaping @Sendable () -> Void) {
+        guard let metalRenderer else {
+            onSlotDone()
+            return
+        }
+        metalRenderer.renderShmFrame(frame, pool: pool, onSlotDone: onSlotDone)
+    }
+
+    func renderInlineFrame(width: Int, height: Int, stride: Int, format: MASDisplayPixelFormat, data: Data) {
+        metalRenderer?.renderInlineFrame(width: width, height: height, stride: stride, format: format, data: data)
+    }
 
     func enqueue(_ sample: CMSampleBuffer) {
         if #available(macOS 15.0, *) {
@@ -79,6 +113,12 @@ final class AndroidDisplayView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         displayLayer.frame = bounds
+        if let metalRenderer {
+            metalRenderer.layer.frame = bounds
+            if usingMetal {
+                metalRenderer.updateDrawableSize(bounds: bounds, scale: window?.backingScaleFactor ?? 2)
+            }
+        }
         CATransaction.commit()
         // Debounce: the virtual display is resized once the window stops moving for a moment.
         resizeWork?.cancel()

@@ -173,6 +173,7 @@ targets:
       - path: SubsystemMediaTests/Fixtures
         buildPhase: resources
       - path: Subsystem/Media
+      - path: Shared/Display
       - path: Shared/AppConfig.swift
       - path: Shared/PerformanceProfile.swift
       - path: Shared/SubsystemPaths.swift

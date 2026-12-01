@@ -21,7 +21,7 @@
 
 import Foundation
 
-final class ScrcpySession: @unchecked Sendable {
+final class ScrcpySession: AndroidWindowSession, @unchecked Sendable {
     enum VideoCodec: String, CaseIterable {
         case h264 = "h264"
         case h265 = "h265"
@@ -278,8 +278,8 @@ final class ScrcpySession: @unchecked Sendable {
 
     // MARK: Control messages
 
-    enum TouchAction: UInt8 { case down = 0, up = 1, move = 2, hoverMove = 7 }
-    enum KeyAction: UInt8 { case down = 0, up = 1 }
+    typealias TouchAction = AndroidTouchAction
+    typealias KeyAction = AndroidKeyAction
 
     static let pointerMouse: UInt64 = 0xFFFF_FFFF_FFFF_FFFF  // -1
     static let buttonPrimary: UInt32 = 1

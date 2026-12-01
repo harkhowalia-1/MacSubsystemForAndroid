@@ -1,0 +1,2 @@
+# Mac Android Subsystem - AIDL VINTF service type for IMasDisplayTransport.
+type hal_mas_display_service, hal_service_type, service_manager_type;

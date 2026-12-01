@@ -19,7 +19,7 @@ final class AndroidWindowController: NSWindowController, NSWindowDelegate {
     private let displayView = AndroidDisplayView(frame: NSRect(x: 0, y: 0, width: 400, height: 780))
     private let overlay = SplashOverlay()
     private var connection: ADBConnection?
-    private var session: ScrcpySession?
+    private var session: (any AndroidWindowSession)?
     private let builder = H26XSampleBuilder()
     private var lastSentSize = (0, 0)
     private var isClosing = false
@@ -94,6 +94,43 @@ final class AndroidWindowController: NSWindowController, NSWindowDelegate {
                 let level = status.level ?? .balanced
                 let screenFPS = self.window?.screen?.maximumFramesPerSecond ?? 60
                 self.beginActivity(for: level)
+
+                let transport = UserDefaults(suiteName: AppConfig.subsystemBundleID)?.string(forKey: "displayTransport") ?? "auto"
+                if transport != "scrcpy", self.displayView.metalRenderer != nil {
+                    let showSoftKbd = UserDefaults(suiteName: AppConfig.subsystemBundleID)?.bool(forKey: "showSoftKeyboard") ?? false
+                    let maxFPS = min(level.maxFPS, max(screenFPS, 30))
+                    let masConfig = MASDisplaySession.Configuration(
+                        package: package,
+                        width: max(size.width, 320),
+                        height: max(size.height, 320),
+                        dpi: dpi,
+                        maxFPS: maxFPS,
+                        showSoftKeyboard: showSoftKbd
+                    )
+                    let masSession = MASDisplaySession(configuration: masConfig)
+                    self.attachMASDisplay(masSession)
+                    do {
+                        try await Task.detached(priority: .userInitiated) {
+                            try masSession.start()
+                        }.value
+                        self.lastSentSize = self.displayView.pixelSize
+                        self.window?.makeFirstResponder(self.displayView)
+                        self.gamepads.session = masSession
+                        if self.window?.isKeyWindow == true { self.gamepads.activate() }
+                        return
+                    } catch {
+                        // Fall back cleanly to scrcpy on older ROMs without mas-windowd
+                        // unless the user explicitly forced "shm".
+                        masSession.onClose = nil
+                        masSession.stop()
+                        self.session = nil
+                        self.displayView.session = nil
+                        if transport == "shm" {
+                            throw error
+                        }
+                    }
+                }
+
                 let session = try await Task.detached(priority: .userInitiated) {
                     try Self.connect(port: status.adbPort, package: package, width: size.width, height: size.height,
                                      dpi: dpi, level: level, screenFPS: screenFPS)
@@ -153,10 +190,59 @@ final class AndroidWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    private func attachMASDisplay(_ masSession: MASDisplaySession) {
+        self.connection = nil
+        self.session = masSession
+        displayView.session = masSession
+        displayView.setUseMetalRenderer(true)
+
+        masSession.onVideoSize = { [weak self] width, height in
+            DispatchQueue.main.async {
+                self?.displayView.frameSize = CGSize(width: width, height: height)
+            }
+        }
+        masSession.onShmFrame = { [weak self, weak masSession] frame, pool in
+            guard let self else {
+                masSession?.releaseFrameSlot(index: frame.slotIndex, generation: frame.generation)
+                return
+            }
+            let slotIndex = frame.slotIndex
+            let generation = frame.generation
+            self.displayView.renderShmFrame(frame, pool: pool) { [weak masSession] in
+                masSession?.releaseFrameSlot(index: slotIndex, generation: generation)
+            }
+            DispatchQueue.main.async {
+                self.overlay.hide()
+            }
+        }
+        masSession.onInlineFrame = { [weak self] width, height, stride, format, data in
+            guard let self else { return }
+            self.displayView.renderInlineFrame(width: width, height: height, stride: stride, format: format, data: data)
+            DispatchQueue.main.async {
+                self.overlay.hide()
+            }
+        }
+        masSession.onClipboard = { text in
+            DispatchQueue.main.async {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            }
+        }
+        masSession.onOrientation = { [weak self] landscape in
+            DispatchQueue.main.async {
+                self?.applyRequestedOrientation(landscape)
+            }
+        }
+        masSession.onClose = { [weak self] error in
+            DispatchQueue.main.async { self?.sessionEnded(error) }
+        }
+    }
+
     private func attach(_ connection: ADBConnection, _ session: ScrcpySession) {
         self.connection = connection
         self.session = session
         displayView.session = session
+        displayView.setUseMetalRenderer(false)
 
         session.onVideoCodec = { [weak self] codec in
             self?.builder.configure(codec: codec)

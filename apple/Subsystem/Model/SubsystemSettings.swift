@@ -52,6 +52,8 @@ final class SubsystemSettings: ObservableObject {
     @Published var displayDensity: Double { didSet { defaults.set(displayDensity, forKey: "displayDensity") } }
     /// Preferred scrcpy streaming codec: `"auto"` (HEVC when `c2.mas.hevc.encoder` is available, else H.264), `"h264"`, or `"h265"`.
     @Published var scrcpyVideoCodec: String { didSet { defaults.set(scrcpyVideoCodec, forKey: "scrcpyVideoCodec") } }
+    /// Preferred app window display transport: `"auto"` (raw SHM when `mas-windowd` is available, else scrcpy), `"shm"`, or `"scrcpy"`.
+    @Published var displayTransport: String { didSet { defaults.set(displayTransport, forKey: "displayTransport") } }
     @Published var notifications: Bool { didSet { defaults.set(notifications, forKey: "notifications") } }
     @Published var performanceMode: PerformanceMode {
         didSet { defaults.set(performanceMode.rawValue, forKey: "performanceMode") }
@@ -81,6 +83,7 @@ final class SubsystemSettings: ObservableObject {
         showSoftKeyboard = defaults.bool(forKey: "showSoftKeyboard")
         displayDensity = defaults.object(forKey: "displayDensity") as? Double ?? 1.0
         scrcpyVideoCodec = defaults.string(forKey: "scrcpyVideoCodec") ?? "auto"
+        displayTransport = defaults.string(forKey: "displayTransport") ?? "auto"
         notifications = defaults.object(forKey: "notifications") as? Bool ?? true
         performanceMode = PerformanceMode(saved: defaults.string(forKey: "performanceMode") ?? "") ?? .smart
         controllers = defaults.object(forKey: "controllers") as? Bool ?? true

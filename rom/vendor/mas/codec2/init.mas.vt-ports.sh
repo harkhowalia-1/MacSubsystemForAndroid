@@ -17,13 +17,18 @@ for sys_port in /sys/class/virtio-ports/vport*p*; do
         if [ "${port_name}" = "com.mas.videotoolbox" ]; then
             chown mediacodec:system "${dev_node}"
             chmod 0660 "${dev_node}"
+        elif [ "${port_name}" = "com.mas.display" ]; then
+            chown system:system "${dev_node}"
+            chmod 0660 "${dev_node}"
         fi
         rm -f "/dev/virtio-ports/${port_name}"
         ln -s "${dev_node}" "/dev/virtio-ports/${port_name}"
     fi
 done
 
-if [ -b /dev/block/pmem0 ]; then
-    chown mediacodec:system /dev/block/pmem0
-    chmod 0660 /dev/block/pmem0
-fi
+for pmem_dev in /dev/block/pmem0 /dev/block/pmem1 /dev/block/pmem2 /dev/block/pmem3; do
+    if [ -b "${pmem_dev}" ]; then
+        chown mediacodec:system "${pmem_dev}"
+        chmod 0660 "${pmem_dev}"
+    fi
+done

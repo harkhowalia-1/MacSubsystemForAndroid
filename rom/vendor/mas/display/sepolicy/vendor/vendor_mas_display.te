@@ -1,0 +1,19 @@
+# Mac Android Subsystem - Vendor SELinux policy for vendor.mas.display@1.0-service.
+
+type vendor_mas_display, domain;
+type vendor_mas_display_exec, exec_type, vendor_file_type, file_type;
+
+init_daemon_domain(vendor_mas_display)
+hal_server_domain(vendor_mas_display, hal_mas_display)
+binder_use(vendor_mas_display)
+
+# Virtio-serial (/dev/virtio-ports/com.mas.display) and NVDIMM SHM (/dev/block/pmem*)
+allow vendor_mas_display mas_vt_device:dir r_dir_perms;
+allow vendor_mas_display mas_vt_device:lnk_file read;
+allow vendor_mas_display mas_vt_device:chr_file rw_file_perms;
+allow vendor_mas_display mas_vt_device:blk_file rw_file_perms;
+allow vendor_mas_display hal_graphics_composer_pmem_device:blk_file rw_file_perms;
+allow vendor_mas_display block_device:dir search;
+
+# Read/map memfd ParcelFileDescriptors transferred from mas-windowd over Binder
+allow vendor_mas_display tmpfs:file { getattr read map };

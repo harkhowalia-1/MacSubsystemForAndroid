@@ -1,0 +1,26 @@
+// Mac Android Subsystem - Soong build rules for vendor.mas.display@1.0-service.
+
+cc_binary {
+    name: "vendor.mas.display@1.0-service",
+    vendor: true,
+    relative_install_path: "hw",
+    init_rc: ["init.mas.display.rc"],
+    vintf_fragments: ["vendor.mas.display.xml"],
+    srcs: [
+        "DisplayTransportClient.cpp",
+        "service.cpp",
+    ],
+    local_include_dirs: ["include"],
+    shared_libs: [
+        "libbase",
+        "libbinder_ndk",
+        "liblog",
+        "libutils",
+        "vendor.mas.display-V1-ndk",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}

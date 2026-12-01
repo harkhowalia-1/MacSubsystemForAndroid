@@ -54,8 +54,11 @@ public:
             return true;
         }
 #ifdef O_DIRECT
-        if (openPmemDirect("/dev/block/pmem0")) {
-            return true;
+        for (int idx = 0; idx < 4; ++idx) {
+            std::string dev_path = "/dev/block/pmem" + std::to_string(idx);
+            if (openPmemDirect(dev_path.c_str())) {
+                return true;
+            }
         }
 #endif
         return false;

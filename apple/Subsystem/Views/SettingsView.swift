@@ -614,6 +614,11 @@ struct AdvancedSettingsView: View {
                     .frame(maxWidth: 260)
                 }
                 Toggle("Show Android's on-screen keyboard", isOn: $settings.showSoftKeyboard)
+                Picker("Display transport", selection: $settings.displayTransport) {
+                    Text("Automatic (Raw SHM if available)").tag("auto")
+                    Text("Raw SHM (lossless Metal)").tag("shm")
+                    Text("scrcpy (H.264 / HEVC)").tag("scrcpy")
+                }
                 Picker("Streaming codec", selection: $settings.scrcpyVideoCodec) {
                     Text("Automatic (HEVC if available)").tag("auto")
                     Text("H.264").tag("h264")

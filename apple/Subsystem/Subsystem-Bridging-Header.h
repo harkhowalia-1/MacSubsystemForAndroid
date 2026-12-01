@@ -6,5 +6,6 @@
 #define SUBSYSTEM_BRIDGING_HEADER_H
 
 #include "vt_protocol.h"
+#include "mas_display_protocol.h"
 
 #endif /* SUBSYSTEM_BRIDGING_HEADER_H */
