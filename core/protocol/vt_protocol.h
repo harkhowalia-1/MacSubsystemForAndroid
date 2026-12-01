@@ -57,6 +57,7 @@ typedef enum VTPacketFlags {
     VT_FLAG_CSD       = (1u << 1),
     VT_FLAG_EOS       = (1u << 2),
     VT_FLAG_SHM_READY = (1u << 3), /* Guest OPEN_STREAM: guest mapped shared-memory ring */
+    VT_FLAG_DROPPED   = (1u << 4), /* Guest OPEN_STREAM: accepts drop notices; Host OUTPUT_FRAME: frame dropped (0-byte payload) */
     VT_FLAG_ECHO_TEST = (1u << 15)
 } VTPacketFlags;
 

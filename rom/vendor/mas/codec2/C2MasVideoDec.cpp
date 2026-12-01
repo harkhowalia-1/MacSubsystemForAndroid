@@ -585,6 +585,40 @@ void C2MasVideoDec::handleDecodedFrame(mas::codec2::VTDecodedOutputFrame&& frame
     (void)init_generation;
     const uint64_t current_gen = mFlushGeneration.load(std::memory_order_acquire);
 
+    // Non-fatal dropped frame (e.g., open-GOP HEVC RASL leading frame after
+    // seek/flush): complete the matching C2Work with FLAG_DROP_FRAME and no
+    // output buffer so CCodec immediately reclaims its input pipeline slot.
+    if (frame.dropped) {
+        {
+            std::lock_guard<std::mutex> lock(mStateMutex);
+            if (!mStreamOpen) {
+                return;
+            }
+        }
+        if (mFlushGeneration.load(std::memory_order_acquire) != current_gen) {
+            return;
+        }
+        auto pending = mWorkTracker.takeForPts(frame.pts_us);
+        if (!pending.has_value()) {
+            return;
+        }
+        const int64_t out_pts = frame.pts_us;
+        const bool out_eos = pending->is_eos;
+        finish(pending->frame_index,
+               [out_pts, out_eos](const std::unique_ptr<C2Work>& work) {
+                   auto& worklet = work->worklets.front();
+                   worklet->output.flags = static_cast<C2FrameData::flags_t>(
+                       C2FrameData::FLAG_DROP_FRAME |
+                       (out_eos ? C2FrameData::FLAG_END_OF_STREAM : 0));
+                   worklet->output.ordinal = work->input.ordinal;
+                   worklet->output.ordinal.timestamp = static_cast<uint64_t>(out_pts);
+                   worklet->output.buffers.clear();
+                   work->workletsProcessed = 1u;
+                   work->result = C2_OK;
+               });
+        return;
+    }
+
     std::shared_ptr<C2BlockPool> pool;
     bool resolution_changed = false;
     {

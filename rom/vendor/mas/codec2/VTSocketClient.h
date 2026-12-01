@@ -45,6 +45,9 @@ struct VTDecodedOutputFrame {
     uint32_t shm_slot_index = 0;
     uint32_t shm_generation = 0;
     bool is_shm = false;
+    /// True when the host VideoToolbox decoder dropped this frame without
+    /// producing pixel data (e.g., open-GOP leading RASL frame after seek).
+    bool dropped = false;
 
     const uint8_t* dataPtr() const { return is_shm ? shm_data : nv12_data.data(); }
     size_t dataSize() const { return is_shm ? shm_size : nv12_data.size(); }

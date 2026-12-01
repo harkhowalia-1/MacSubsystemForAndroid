@@ -376,6 +376,7 @@ final class VideoToolboxBridge: @unchecked Sendable {
             }
             let streamID = header.streamID
             let guestShmReady = (header.flags & VT_FLAG_SHM_READY.rawValue) != 0
+            let guestSupportsDropNotify = (header.flags & VT_FLAG_DROPPED.rawValue) != 0
             let shmPool = guestShmReady ? sharedMemoryPool : nil
             do {
                 var shmHandler: VTDecoderSession.ShmOutputHandler? = nil
@@ -397,6 +398,20 @@ final class VideoToolboxBridge: @unchecked Sendable {
                         }
                     }
                 }
+                var droppedHandler: VTDecoderSession.DroppedFrameHandler? = nil
+                if guestSupportsDropNotify {
+                    droppedHandler = { [weak client] ptsUs in
+                        guard let client else { return }
+                        let packet = VTPacket(
+                            msgType: VT_MSG_OUTPUT_FRAME,
+                            streamID: streamID,
+                            flags: VT_FLAG_DROPPED.rawValue,
+                            ptsUs: ptsUs,
+                            payload: Data()
+                        )
+                        _ = client.send(packet.serialize())
+                    }
+                }
                 decoderSession = try VTDecoderSession(
                     codecFourCC: request.codecFourCC,
                     width: request.width,
@@ -406,7 +421,8 @@ final class VideoToolboxBridge: @unchecked Sendable {
                     performanceLevel: level,
                     streamID: streamID,
                     sharedMemoryPool: shmPool,
-                    onShmOutput: shmHandler
+                    onShmOutput: shmHandler,
+                    onDroppedFrame: droppedHandler
                 ) { [weak client] frame in
                     guard let client else { return }
                     let packet = VTPacket(

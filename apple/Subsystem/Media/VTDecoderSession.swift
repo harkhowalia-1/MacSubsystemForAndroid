@@ -127,6 +127,7 @@ struct VTShmOutputEvent: Sendable {
 final class VTDecoderSession: @unchecked Sendable {
     typealias OutputHandler = @Sendable (VTDecodedFrame) -> Void
     typealias ShmOutputHandler = @Sendable (VTShmOutputEvent) -> Void
+    typealias DroppedFrameHandler = @Sendable (Int64) -> Void
 
     let codec: VTVideoCodec
     let requireHardware: Bool
@@ -141,6 +142,7 @@ final class VTDecoderSession: @unchecked Sendable {
     private let streamID: UInt32
     private let sharedMemoryPool: VTSharedMemoryPool?
     private let onShmOutput: ShmOutputHandler?
+    private let onDroppedFrame: DroppedFrameHandler?
     private var parameterSets: AnnexBParameterSetStore
     private var rawFormatDescription: CMVideoFormatDescription?
     private var vp9ConfigAtom: Data?
@@ -164,6 +166,7 @@ final class VTDecoderSession: @unchecked Sendable {
         streamID: UInt32 = 0,
         sharedMemoryPool: VTSharedMemoryPool? = nil,
         onShmOutput: ShmOutputHandler? = nil,
+        onDroppedFrame: DroppedFrameHandler? = nil,
         onOutput: @escaping OutputHandler
     ) throws {
         guard width <= VTProtocolConstants.maxVideoWidth,
@@ -183,6 +186,7 @@ final class VTDecoderSession: @unchecked Sendable {
         self.streamID = streamID
         self.sharedMemoryPool = sharedMemoryPool
         self.onShmOutput = onShmOutput
+        self.onDroppedFrame = onDroppedFrame
         self.configuredWidth = Int32(width)
         self.configuredHeight = Int32(height)
         self.performanceLevel = performanceLevel
@@ -437,7 +441,11 @@ final class VTDecoderSession: @unchecked Sendable {
         if !hasVCL {
             lock.unlock()
             if isEOS { return drain() }
-            return sawParamSets ? VT_STATUS_OK : VT_STATUS_ERR_DECODE
+            if sawParamSets {
+                onDroppedFrame?(ptsUs)
+                return VT_STATUS_OK
+            }
+            return VT_STATUS_ERR_DECODE
         }
 
         guard let activeSession = session, let formatDescription = parameterSets.formatDescription else {
@@ -574,6 +582,8 @@ final class VTDecoderSession: @unchecked Sendable {
         generation: UInt64,
         isEOS: Bool
     ) -> VTStatus {
+        let dropNotifiedLock = NSLock()
+        var dropNotified = false
         var infoFlags = VTDecodeInfoFlags()
         let decodeStatus = VTDecompressionSessionDecodeFrame(
             activeSession,
@@ -582,7 +592,7 @@ final class VTDecoderSession: @unchecked Sendable {
             infoFlagsOut: &infoFlags
         ) { [weak self] status, callbackFlags, imageBuffer, presentationTimeStamp, _ in
             guard let self else { return }
-            self.handleDecodedOutput(
+            let didDrop = self.handleDecodedOutput(
                 status: status,
                 flags: callbackFlags,
                 imageBuffer: imageBuffer,
@@ -590,6 +600,9 @@ final class VTDecoderSession: @unchecked Sendable {
                 fallbackPtsUs: ptsUs,
                 expectedGeneration: generation
             )
+            if didDrop {
+                dropNotifiedLock.withLock { dropNotified = true }
+            }
         }
 
         let callbackError: OSStatus = lock.withLock { lastCallbackStatus }
@@ -600,6 +613,13 @@ final class VTDecoderSession: @unchecked Sendable {
         }
         if decodeStatus == kVTVideoDecoderReferenceMissingErr {
             Self.logger.debug("Skipping frame with missing reference (status=\(decodeStatus))")
+            let alreadyNotified = dropNotifiedLock.withLock { dropNotified }
+            if !alreadyNotified {
+                let stillActive = lock.withLock { !invalidated && flushGeneration == generation }
+                if stillActive {
+                    onDroppedFrame?(ptsUs)
+                }
+            }
         }
         if callbackError != noErr {
             Self.logger.error("VTDecompressionSession output callback failed: \(callbackError)")
@@ -668,6 +688,7 @@ final class VTDecoderSession: @unchecked Sendable {
         VTSessionSetProperty(session, key: kVTDecompressionPropertyKey_MaximizePowerEfficiency, value: powerEfficient)
     }
 
+    @discardableResult
     private func handleDecodedOutput(
         status: OSStatus,
         flags: VTDecodeInfoFlags,
@@ -675,34 +696,39 @@ final class VTDecoderSession: @unchecked Sendable {
         presentationTimeStamp: CMTime,
         fallbackPtsUs: Int64,
         expectedGeneration: UInt64
-    ) {
-        let shouldDeliver: Bool = lock.withLock {
+    ) -> Bool {
+        let outcome: (deliver: Bool, dropped: Bool) = lock.withLock {
             guard !invalidated && flushGeneration == expectedGeneration else {
-                return false
+                return (false, false)
             }
             if status == kVTVideoDecoderReferenceMissingErr || flags.contains(.frameDropped) {
                 // Non-fatal: expected for leading RASL/B-frames after seeking or
                 // flushing to an open-GOP random-access keyframe (e.g., HEVC CRA).
-                return false
+                return (false, true)
             }
             if status != noErr {
                 lastCallbackStatus = status
-                return false
+                return (false, false)
             }
-            return true
+            if imageBuffer == nil {
+                return (false, true)
+            }
+            return (true, false)
         }
-        if status == kVTVideoDecoderReferenceMissingErr {
-            Self.logger.debug("Dropped open-GOP leading frame missing reference (pts=\(fallbackPtsUs))")
-        }
-        guard shouldDeliver else { return }
-        guard let pixelBuffer = imageBuffer else { return }
-
         let ptsUs: Int64
         if presentationTimeStamp.isValid && presentationTimeStamp.isNumeric {
             ptsUs = CMTimeConvertScale(presentationTimeStamp, timescale: 1_000_000, method: .roundHalfAwayFromZero).value
         } else {
             ptsUs = fallbackPtsUs
         }
+        if outcome.dropped {
+            if status == kVTVideoDecoderReferenceMissingErr {
+                Self.logger.debug("Dropped open-GOP leading frame missing reference (pts=\(ptsUs))")
+            }
+            onDroppedFrame?(ptsUs)
+            return true
+        }
+        guard outcome.deliver, let pixelBuffer = imageBuffer else { return false }
 
         if codec.usesAnnexB {
             // VideoToolbox invokes output callbacks in decode order (DTS); maintain a small
@@ -723,7 +749,7 @@ final class VTDecoderSession: @unchecked Sendable {
                     fallbackPtsUs: item.ptsUs
                 )
             }
-            return
+            return false
         }
 
         emitDecodedPixelBuffer(
@@ -731,6 +757,7 @@ final class VTDecoderSession: @unchecked Sendable {
             presentationTimeStamp: presentationTimeStamp,
             fallbackPtsUs: ptsUs
         )
+        return false
     }
 
     private func emitDecodedPixelBuffer(

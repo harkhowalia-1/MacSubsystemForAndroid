@@ -442,9 +442,13 @@ VTStatus VTSocketClient::openStream(uint32_t codec_fourcc,
     req.width = width;
     req.height = height;
 
+    uint32_t open_flags = VT_FLAG_DROPPED;
+    if (shm_ready) {
+        open_flags |= VT_FLAG_SHM_READY;
+    }
     VTStatus send_st = sendPacket(VT_MSG_OPEN_STREAM,
                                   stream_id,
-                                  shm_ready ? VT_FLAG_SHM_READY : VT_FLAG_NONE,
+                                  open_flags,
                                   0,
                                   reinterpret_cast<const uint8_t*>(&req),
                                   sizeof(req));
@@ -626,6 +630,17 @@ void VTSocketClient::dispatchPacket(const VTPacketHeader& hdr, std::vector<uint8
             break;
         }
         case VT_MSG_OUTPUT_FRAME: {
+            if ((hdr.flags & VT_FLAG_DROPPED) != 0) {
+                VTDecodedOutputFrame frame;
+                frame.stream_id = hdr.stream_id;
+                frame.pts_us = hdr.pts_us;
+                frame.flags = hdr.flags;
+                frame.dropped = true;
+                if (entry->callbacks.on_output_frame) {
+                    entry->callbacks.on_output_frame(std::move(frame));
+                }
+                break;
+            }
             if (payload.size() < sizeof(VTOutputFrameHeader)) {
                 if (entry->callbacks.on_error) {
                     entry->callbacks.on_error(VT_STATUS_ERR_PROTOCOL);
