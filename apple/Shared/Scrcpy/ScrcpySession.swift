@@ -256,7 +256,8 @@ final class ScrcpySession: @unchecked Sendable {
     enum TouchAction: UInt8 { case down = 0, up = 1, move = 2, hoverMove = 7 }
     enum KeyAction: UInt8 { case down = 0, up = 1 }
 
-    static let pointerMouse: UInt64 = 0xFFFF_FFFF_FFFF_FFFF  // -1
+    static let pointerMouse: UInt64 = 0xFFFF_FFFF_FFFF_FFFF          // -1
+    static let pointerGenericFinger: UInt64 = 0xFFFF_FFFF_FFFF_FFFE  // -2
     static let buttonPrimary: UInt32 = 1
     static let buttonSecondary: UInt32 = 2
 

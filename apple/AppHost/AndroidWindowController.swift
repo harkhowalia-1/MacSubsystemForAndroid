@@ -17,7 +17,11 @@ final class AndroidWindowController: NSWindowController, NSWindowDelegate {
     let app: AndroidApp
     let icon: NSImage?
     private let displayView = AndroidDisplayView(frame: NSRect(x: 0, y: 0, width: 400, height: 780))
+    private let keymapper = TouchKeymapper()
+    private let keymapOverlay = KeymapOverlayView()
     private let overlay = SplashOverlay()
+    private var fpsButton: NSButton?
+    private var editControlsButton: NSButton?
     private var connection: ADBConnection?
     private var session: ScrcpySession?
     private let builder = H264SampleBuilder()
@@ -48,14 +52,20 @@ final class AndroidWindowController: NSWindowController, NSWindowDelegate {
         let container = NSView()
         container.wantsLayer = true
         displayView.translatesAutoresizingMaskIntoConstraints = false
+        keymapOverlay.translatesAutoresizingMaskIntoConstraints = false
         overlay.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(displayView)
+        container.addSubview(keymapOverlay)
         container.addSubview(overlay)
         NSLayoutConstraint.activate([
             displayView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             displayView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             displayView.topAnchor.constraint(equalTo: container.safeAreaLayoutGuide.topAnchor),
             displayView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            keymapOverlay.leadingAnchor.constraint(equalTo: displayView.leadingAnchor),
+            keymapOverlay.trailingAnchor.constraint(equalTo: displayView.trailingAnchor),
+            keymapOverlay.topAnchor.constraint(equalTo: displayView.topAnchor),
+            keymapOverlay.bottomAnchor.constraint(equalTo: displayView.bottomAnchor),
             overlay.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             overlay.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             overlay.topAnchor.constraint(equalTo: container.topAnchor),
@@ -66,6 +76,8 @@ final class AndroidWindowController: NSWindowController, NSWindowDelegate {
             window.center()
         }
         addBackButton(to: window)
+        addGameControlsButtons(to: window)
+        setupKeymapper()
         overlay.show(icon: icon, title: app.label, message: "Starting Android…", busy: true)
 
         displayView.onPixelSizeChange = { [weak self] width, height in
@@ -144,7 +156,9 @@ final class AndroidWindowController: NSWindowController, NSWindowDelegate {
 
         session.onVideoSize = { [weak self] width, height in
             DispatchQueue.main.async {
-                self?.displayView.frameSize = CGSize(width: width, height: height)
+                let size = CGSize(width: width, height: height)
+                self?.displayView.frameSize = size
+                self?.keymapOverlay.frameSize = size
             }
         }
         session.onVideoPacket = { [weak self] data, isConfig, _, pts in
@@ -189,6 +203,8 @@ final class AndroidWindowController: NSWindowController, NSWindowDelegate {
 
     private func sessionEnded(_ error: Error?) {
         guard !isClosing else { return }
+        displayView.releasePressedKeys()
+        keymapper.suspendForFocusLoss()
         orientationWatch?.cancel()
         gamepads.session = nil
         session = nil
@@ -209,6 +225,8 @@ final class AndroidWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        displayView.releasePressedKeys()
+        keymapper.suspendForFocusLoss()
         gamepads.deactivate()
     }
 
@@ -222,6 +240,8 @@ final class AndroidWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        displayView.releasePressedKeys()
+        keymapper.suspendForFocusLoss()
         gamepads.deactivate()
         isClosing = true
         orientationWatch?.cancel()
@@ -338,17 +358,113 @@ final class AndroidWindowController: NSWindowController, NSWindowDelegate {
         session?.startApp("+\(app.package)") // "+" force-stops the app first
     }
 
+    @objc func toggleGameControls(_ sender: Any?) {
+        if keymapOverlay.isEditing {
+            keymapOverlay.isEditing = false
+            updateGameControlsButtons()
+        }
+        window?.makeFirstResponder(displayView)
+        if !keymapper.enabled {
+            keymapper.setEnabled(true, lockCursorIn: displayView)
+        } else if !keymapper.aimLocked {
+            keymapper.setAimLocked(true, in: displayView)
+        } else {
+            keymapper.setEnabled(false)
+        }
+    }
+
+    @objc func editGameControls(_ sender: Any?) {
+        let nextEditing = !keymapOverlay.isEditing
+        if nextEditing {
+            keymapper.setAimLocked(false, in: displayView)
+        }
+        keymapOverlay.isEditing = nextEditing
+        if !nextEditing {
+            window?.makeFirstResponder(displayView)
+        }
+        updateGameControlsButtons()
+    }
+
+    private func setupKeymapper() {
+        displayView.keymapper = keymapper
+        keymapOverlay.keymapper = keymapper
+        keymapper.configure(frameSize: displayView.frameSize) { [weak self] action, x, y, pointer, pressure in
+            self?.session?.injectTouch(action, x: x, y: y, pointer: pointer,
+                                       pressure: pressure, actionButton: 0, buttons: 0)
+        }
+        keymapper.onStateChange = { [weak self] enabled, aimLocked in
+            guard let self else { return }
+            if aimLocked { self.displayView.releasePressedKeys() }
+            self.updateGameControlsButtons()
+            if enabled && aimLocked {
+                self.keymapOverlay.showToast("FPS Controls On · Press Tab or Esc to release cursor")
+            } else if enabled {
+                self.keymapOverlay.showToast("Cursor Unlocked · Press Tab to resume FPS Aim")
+            } else {
+                self.keymapOverlay.showToast("FPS Controls Off", duration: 1.6)
+            }
+        }
+        keymapOverlay.onFinishEditing = { [weak self] in
+            guard let self else { return }
+            self.updateGameControlsButtons()
+            self.window?.makeFirstResponder(self.displayView)
+        }
+    }
+
+    private func updateGameControlsButtons() {
+        if let fpsButton {
+            if keymapper.enabled && keymapper.aimLocked {
+                fpsButton.contentTintColor = NSColor(calibratedRed: 0x3D / 255.0, green: 0xDC / 255.0, blue: 0x84 / 255.0, alpha: 1)
+            } else if keymapper.enabled {
+                fpsButton.contentTintColor = .controlAccentColor
+            } else {
+                fpsButton.contentTintColor = nil
+            }
+        }
+        editControlsButton?.contentTintColor = keymapOverlay.isEditing ? .controlAccentColor : nil
+    }
+
     private func addBackButton(to window: NSWindow) {
         let button = NSButton(image: NSImage(systemSymbolName: "chevron.backward", accessibilityDescription: "Back")!,
                               target: self, action: #selector(goBack(_:)))
         button.bezelStyle = .texturedRounded
         button.isBordered = false
+        button.refusesFirstResponder = true
         button.toolTip = "Back (⌘[)"
         let accessory = NSTitlebarAccessoryViewController()
         accessory.layoutAttribute = .leading
         let holder = NSView(frame: NSRect(x: 0, y: 0, width: 34, height: 28))
         button.frame = NSRect(x: 4, y: 2, width: 26, height: 24)
         holder.addSubview(button)
+        accessory.view = holder
+        window.addTitlebarAccessoryViewController(accessory)
+    }
+
+    private func addGameControlsButtons(to window: NSWindow) {
+        let fps = NSButton(image: NSImage(systemSymbolName: "scope", accessibilityDescription: "FPS Game Controls")!,
+                           target: self, action: #selector(toggleGameControls(_:)))
+        fps.bezelStyle = .texturedRounded
+        fps.isBordered = false
+        fps.refusesFirstResponder = true
+        fps.toolTip = "FPS Game Controls (⌘G · Tab to lock/unlock cursor)"
+
+        let edit = NSButton(image: NSImage(systemSymbolName: "slider.horizontal.3", accessibilityDescription: "Edit Game Controls")!,
+                            target: self, action: #selector(editGameControls(_:)))
+        edit.bezelStyle = .texturedRounded
+        edit.isBordered = false
+        edit.refusesFirstResponder = true
+        edit.toolTip = "Edit Game Controls Layout (⌘⇧G)"
+
+        self.fpsButton = fps
+        self.editControlsButton = edit
+
+        let accessory = NSTitlebarAccessoryViewController()
+        accessory.layoutAttribute = .trailing
+        let holder = NSView(frame: NSRect(x: 0, y: 0, width: 62, height: 28))
+        fps.frame = NSRect(x: 2, y: 2, width: 26, height: 24)
+        edit.frame = NSRect(x: 32, y: 2, width: 26, height: 24)
+        holder.addSubview(fps)
+        holder.addSubview(edit)
         accessory.view = holder
         window.addTitlebarAccessoryViewController(accessory)
     }

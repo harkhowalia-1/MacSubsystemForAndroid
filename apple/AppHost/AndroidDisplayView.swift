@@ -1,9 +1,10 @@
 // Mac Android Subsystem - the view that shows one Android app's virtual display
 // and turns Mac input into Android input.
 //
-// Mouse: left button = finger touch (scrcpy maps the "mouse" pointer with only the
-// primary button to a touchscreen event), right button = mouse secondary click,
-// trackpad and wheel = scroll, hover = mouse hover.
+// Mouse: left button = finger touch (`pointerGenericFinger` -> SOURCE_TOUCHSCREEN +
+// TOOL_TYPE_FINGER so touch-only games such as Unity/Call of Duty Mobile receive
+// clicks and drags natively), right button = mouse secondary click, trackpad and
+// wheel = scroll, hover = mouse hover.
 // Keyboard: text goes as text, everything else as keycodes (AndroidKeys).
 //
 // Licensed under the GNU General Public License v3 or later.
@@ -13,14 +14,20 @@ import AVFoundation
 
 final class AndroidDisplayView: NSView {
     weak var session: ScrcpySession?
+    var keymapper: TouchKeymapper?
     /// Size of the Android frame in pixels; input coordinates are scaled to it.
-    var frameSize = CGSize(width: 1, height: 1)
+    var frameSize = CGSize(width: 1, height: 1) {
+        didSet { keymapper?.updateFrameSize(frameSize) }
+    }
     /// Called when the view's pixel size settles after a resize.
     var onPixelSizeChange: ((Int, Int) -> Void)?
 
     let displayLayer = AVSampleBufferDisplayLayer()
     private var trackingArea: NSTrackingArea?
+    private var primaryDown = false
     private var buttons: UInt32 = 0
+    /// Physical macOS keyCodes currently held down as Android keycode events (guarantees balanced keyUp).
+    private var pressedKeycodes: [UInt16: Int32] = [:]
     private var resizeWork: DispatchWorkItem?
 
     override init(frame: NSRect) {
@@ -113,40 +120,62 @@ final class AndroidDisplayView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
+        if keymapper?.handleMouseDown(right: false) == true { return }
         guard let (x, y) = androidPoint(event) else { return }
-        buttons |= ScrcpySession.buttonPrimary
-        session?.injectTouch(.down, x: x, y: y, actionButton: ScrcpySession.buttonPrimary, buttons: buttons)
+        primaryDown = true
+        session?.injectTouch(.down, x: x, y: y, pointer: ScrcpySession.pointerGenericFinger,
+                             pressure: 1, actionButton: 0, buttons: 0)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let (x, y) = androidPoint(event) else { return }
-        session?.injectTouch(.move, x: x, y: y, buttons: buttons)
+        if keymapper?.handleMouseDelta(dx: event.deltaX, dy: event.deltaY) == true { return }
+        guard primaryDown, let (x, y) = androidPoint(event) else { return }
+        session?.injectTouch(.move, x: x, y: y, pointer: ScrcpySession.pointerGenericFinger,
+                             pressure: 1, actionButton: 0, buttons: 0)
     }
 
     override func mouseUp(with event: NSEvent) {
+        if keymapper?.handleMouseUp(right: false) == true { return }
+        guard primaryDown else { return }
+        primaryDown = false
         guard let (x, y) = androidPoint(event) else { return }
-        buttons &= ~ScrcpySession.buttonPrimary
-        session?.injectTouch(.up, x: x, y: y, actionButton: ScrcpySession.buttonPrimary, buttons: buttons)
+        session?.injectTouch(.up, x: x, y: y, pointer: ScrcpySession.pointerGenericFinger,
+                             pressure: 0, actionButton: 0, buttons: 0)
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        if keymapper?.handleMouseDown(right: true) == true { return }
         guard let (x, y) = androidPoint(event) else { return }
         buttons |= ScrcpySession.buttonSecondary
         session?.injectTouch(.down, x: x, y: y, actionButton: ScrcpySession.buttonSecondary, buttons: buttons)
     }
 
+    override func rightMouseDragged(with event: NSEvent) {
+        if keymapper?.handleMouseDelta(dx: event.deltaX, dy: event.deltaY) == true { return }
+        super.rightMouseDragged(with: event)
+    }
+
     override func rightMouseUp(with event: NSEvent) {
+        if keymapper?.handleMouseUp(right: true) == true { return }
         guard let (x, y) = androidPoint(event) else { return }
         buttons &= ~ScrcpySession.buttonSecondary
         session?.injectTouch(.up, x: x, y: y, actionButton: ScrcpySession.buttonSecondary, buttons: buttons)
     }
 
+    override func otherMouseDragged(with event: NSEvent) {
+        if keymapper?.handleMouseDelta(dx: event.deltaX, dy: event.deltaY) == true { return }
+        super.otherMouseDragged(with: event)
+    }
+
     override func mouseMoved(with event: NSEvent) {
-        guard buttons == 0, let (x, y) = androidPoint(event) else { return }
+        if keymapper?.handleMouseDelta(dx: event.deltaX, dy: event.deltaY) == true { return }
+        guard !primaryDown, buttons == 0, let (x, y) = androidPoint(event) else { return }
         session?.injectTouch(.hoverMove, x: x, y: y, pressure: 0)
     }
 
     override func scrollWheel(with event: NSEvent) {
+        guard keymapper?.aimLocked != true else { return }
         guard let (x, y) = androidPoint(event) else { return }
         // Trackpads report precise point deltas; wheels report lines.
         let divisor: CGFloat = event.hasPreciseScrollingDeltas ? 30 : 1
@@ -158,20 +187,47 @@ final class AndroidDisplayView: NSView {
 
     // MARK: Keyboard
 
-    override func keyDown(with event: NSEvent) {
-        if let text = AndroidKeys.text(for: event) {
-            session?.injectText(text)
-            return
+    func releasePressedKeys() {
+        let held = pressedKeycodes
+        pressedKeycodes.removeAll()
+        for (_, code) in held {
+            session?.injectKey(.up, keycode: code, metaState: 0)
         }
-        guard let code = AndroidKeys.keycodes[Int(event.keyCode)] else { return }
-        session?.injectKey(.down, keycode: code, repeat: event.isARepeat ? 1 : 0,
-                           metaState: AndroidKeys.metaState(event.modifierFlags))
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if keymapper?.handleKeyDown(event, in: self) == true { return }
+        guard let routing = AndroidKeys.route(for: event) else { return }
+        switch routing {
+        case .keycode(let code):
+            pressedKeycodes[event.keyCode] = code
+            session?.injectKey(.down, keycode: code, repeat: event.isARepeat ? 1 : 0,
+                               metaState: AndroidKeys.metaState(event.modifierFlags))
+        case .text(let text):
+            session?.injectText(text)
+        }
     }
 
     override func keyUp(with event: NSEvent) {
-        if AndroidKeys.text(for: event) != nil { return }
-        guard let code = AndroidKeys.keycodes[Int(event.keyCode)] else { return }
+        if keymapper?.handleKeyUp(event) == true { return }
+        guard let code = pressedKeycodes.removeValue(forKey: event.keyCode) else { return }
         session?.injectKey(.up, keycode: code, metaState: AndroidKeys.metaState(event.modifierFlags))
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        keymapper?.handleFlagsChanged(event)
+        if keymapper?.aimLocked != true, let mod = AndroidKeys.modifierKeys[Int(event.keyCode)] {
+            let meta = AndroidKeys.metaState(event.modifierFlags)
+            if event.modifierFlags.contains(mod.flag) {
+                if pressedKeycodes[event.keyCode] == nil {
+                    pressedKeycodes[event.keyCode] = mod.keycode
+                    session?.injectKey(.down, keycode: mod.keycode, repeat: 0, metaState: meta)
+                }
+            } else if let code = pressedKeycodes.removeValue(forKey: event.keyCode) {
+                session?.injectKey(.up, keycode: code, metaState: meta)
+            }
+        }
+        super.flagsChanged(with: event)
     }
 
     /// Control-key shortcuts reach keyDown; Command shortcuts are menu items (Edit menu).

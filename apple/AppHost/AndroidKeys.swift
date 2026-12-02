@@ -1,8 +1,13 @@
 // Mac Android Subsystem - Mac keyboard to Android key events.
 //
-// Printable characters are sent as text (scrcpy's INJECT_TEXT), so every Mac
-// keyboard layout and dead key works. Everything else (arrows, Return, Delete,
-// shortcuts with Control) is sent as an Android keycode with its meta state.
+// Hybrid routing:
+//   - ASCII letters A-Z (layout-aware via charactersIgnoringModifiers), unshifted
+//     digits 0-9, Space, modifiers (Shift/Ctrl/Alt), Control shortcuts, and
+//     non-printable keys (arrows, Return, Delete, Escape, F-keys) go as real
+//     KEYCODE down/up events so games and apps receive held key state natively.
+//   - Punctuation, shifted symbols, Option-composed characters, and accented /
+//     non-ASCII characters go via INJECT_TEXT so every Mac keyboard layout
+//     (US, IT, UK, AZERTY, QWERTZ, dead keys) types accurately in text fields.
 //
 // Licensed under the GNU General Public License v3 or later.
 
@@ -10,12 +15,18 @@ import AppKit
 import Carbon.HIToolbox
 
 enum AndroidKeys {
+    enum Routing: Equatable {
+        case keycode(Int32)
+        case text(String)
+    }
+
     // android.view.KeyEvent codes
     static let back: Int32 = 4
     static let home: Int32 = 3
     static let appSwitch: Int32 = 187
     static let enter: Int32 = 66
     static let delete: Int32 = 67
+    static let space: Int32 = 62
 
     // android.view.KeyEvent meta flags
     static let metaShift: Int32 = 0x1
@@ -23,6 +34,16 @@ enum AndroidKeys {
     static let metaCtrl: Int32 = 0x1000
     static let metaMeta: Int32 = 0x10000
     static let metaCapsLock: Int32 = 0x100000
+
+    /// Modifier keyCode -> (Android keycode, corresponding NSEvent.ModifierFlags bit).
+    static let modifierKeys: [Int: (keycode: Int32, flag: NSEvent.ModifierFlags)] = [
+        kVK_Shift: (59, .shift),           // KEYCODE_SHIFT_LEFT
+        kVK_RightShift: (60, .shift),      // KEYCODE_SHIFT_RIGHT
+        kVK_Control: (113, .control),      // KEYCODE_CTRL_LEFT
+        kVK_RightControl: (114, .control), // KEYCODE_CTRL_RIGHT
+        kVK_Option: (57, .option),         // KEYCODE_ALT_LEFT
+        kVK_RightOption: (58, .option),    // KEYCODE_ALT_RIGHT
+    ]
 
     /// macOS virtual key code -> Android keycode.
     static let keycodes: [Int: Int32] = {
@@ -64,6 +85,46 @@ enum AndroidKeys {
         if flags.contains(.control) { meta |= metaCtrl }
         if flags.contains(.capsLock) { meta |= metaCapsLock }
         return meta
+    }
+
+    /// Decides whether a keyDown event should be sent as a real Android keycode
+    /// (preserving hold/release for games and shortcuts) or as UTF-8 text (preserving
+    /// international Mac keyboard punctuation and accented characters).
+    static func route(for event: NSEvent) -> Routing? {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+
+        // Control / Command / Fn shortcuts always go as keycodes.
+        if flags.contains(.control) || flags.contains(.command) || flags.contains(.function) {
+            return keycodes[Int(event.keyCode)].map(Routing.keycode)
+        }
+
+        // Without Option (which composes symbols on Mac layouts), route ASCII A-Z,
+        // Space, and unshifted 0-9 as real keyDown/keyUp keycodes.
+        if !flags.contains(.option) {
+            if let base = event.charactersIgnoringModifiers, base.unicodeScalars.count == 1,
+               let scalar = base.unicodeScalars.first {
+                if scalar.value == 0x20 {
+                    return .keycode(space)
+                }
+                if (0x41...0x5A).contains(scalar.value) { // A-Z
+                    return .keycode(Int32(29 + scalar.value - 0x41))
+                }
+                if (0x61...0x7A).contains(scalar.value) { // a-z
+                    return .keycode(Int32(29 + scalar.value - 0x61))
+                }
+            }
+            if !flags.contains(.shift),
+               let chars = event.characters, chars.unicodeScalars.count == 1,
+               let scalar = chars.unicodeScalars.first,
+               (0x30...0x39).contains(scalar.value) { // unshifted 0-9
+                return .keycode(Int32(7 + scalar.value - 0x30))
+            }
+        }
+
+        if let str = text(for: event) {
+            return .text(str)
+        }
+        return keycodes[Int(event.keyCode)].map(Routing.keycode)
     }
 
     /// Text to type for a key press, or nil when it should go as a keycode.
