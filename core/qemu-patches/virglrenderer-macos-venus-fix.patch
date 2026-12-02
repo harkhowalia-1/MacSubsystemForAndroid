@@ -1,0 +1,728 @@
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -85,14 +85,24 @@
+                                         const int *fds,
+                                         int fd_count)
+ {
++   const struct render_context_op_import_resource_request *req =
++      &request->import_resource;
++
++   if (req->fd_type == VIRGL_RESOURCE_METAL_HEAP) {
++      if (fd_count != 0 || !req->res_ptr) {
++         render_log("failed to attach metal resource with fd_count %d", fd_count);
++         return false;
++      }
++      return render_state_import_resource_metal(ctx->ctx_id, req->res_id, req->fd_type,
++                                                req->res_ptr, req->size);
++   }
++
+    if (fd_count != 1) {
+       render_log("failed to attach resource with fd_count %d", fd_count);
+       return false;
+    }
+ 
+    /* classic 3d resource with valid size reuses the blob import path here */
+-   const struct render_context_op_import_resource_request *req =
+-      &request->import_resource;
+    return render_state_import_resource(ctx->ctx_id, req->res_id, req->fd_type, fds[0],
+                                        req->size);
+ }
+--- a/server/render_protocol.h
++++ b/server/render_protocol.h
+@@ -166,7 +166,9 @@
+    uint32_t res_id;
+    enum virgl_resource_fd_type fd_type;
+    uint64_t size;
+-   /* followed by 1 fd */
++   /* When fd_type == VIRGL_RESOURCE_METAL_HEAP (in-process thread server) */
++   void *res_ptr;
++   /* otherwise followed by 1 fd */
+ };
+ 
+ /* Free a blob resource from the context
+--- a/server/render_socket.c
++++ b/server/render_socket.c
+@@ -53,7 +53,7 @@
+ render_socket_pair(int out_fds[static 2])
+ {
+ #ifdef __APPLE__
+-   int type = SOCK_SEQPACKET;
++   int type = SOCK_STREAM;
+ #else
+    int type = SOCK_SEQPACKET;
+ #endif
+@@ -166,6 +166,9 @@
+          render_log("failed to receive message: %s", strerror(errno));
+          return false;
+       }
++      if (unlikely(s == 0)) {
++         return false;
++      }
+ 
+       if (state == SOCKET_STATE_FIRST_MSG) {
+          _msg_controllen = _msg.msg_controllen;
+@@ -177,8 +180,8 @@
+ 
+       if (unlikely(_msg.msg_flags & MSG_CTRUNC ||
+                    (socket->is_seqpacket &&
+-                     (_msg.msg_flags & MSG_TRUNC) ||
+-                      _msg.msg_iov[0].iov_len != (size_t)s))) {
++                    ((_msg.msg_flags & MSG_TRUNC) ||
++                     _msg.msg_iov[0].iov_len != (size_t)s)))) {
+          render_log("failed to receive message: truncated or incomplete");
+ 
+          int fd_count;
+--- a/server/render_state.c
++++ b/server/render_state.c
+@@ -246,6 +246,17 @@
+    return vkr_renderer_import_resource(ctx_id, res_id, fd_type, fd, size);
+ }
+ 
++bool
++render_state_import_resource_metal(uint32_t ctx_id,
++                                   uint32_t res_id,
++                                   enum virgl_resource_fd_type fd_type,
++                                   void *res_ptr,
++                                   uint64_t size)
++{
++   SCOPE_LOCK_RENDERER();
++   return vkr_renderer_import_resource_metal(ctx_id, res_id, fd_type, res_ptr, size);
++}
++
+ void
+ render_state_destroy_resource(uint32_t ctx_id, uint32_t res_id)
+ {
+--- a/server/render_state.h
++++ b/server/render_state.h
+@@ -51,6 +51,13 @@
+                              int fd,
+                              uint64_t size);
+ 
++bool
++render_state_import_resource_metal(uint32_t ctx_id,
++                                   uint32_t res_id,
++                                   enum virgl_resource_fd_type fd_type,
++                                   void *res_ptr,
++                                   uint64_t size);
++
+ void
+ render_state_destroy_resource(uint32_t ctx_id, uint32_t res_id);
+ 
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -15,6 +15,13 @@
+ #include "util/bitscan.h"
+ 
+ #include "proxy_client.h"
++
++#ifdef ENABLE_METAL
++extern bool
++vrend_renderer_resource_export_metal_heap(struct pipe_resource *pres,
++                                          void **out_heap,
++                                          uint64_t *out_size);
++#endif
+ 
+ struct proxy_fence {
+    uint32_t flags;
+@@ -465,33 +472,47 @@
+     */
+    if (res->fd_type != VIRGL_RESOURCE_FD_INVALID &&
+        res->fd_type != VIRGL_RESOURCE_FD_DMABUF &&
+-       res->fd_type != VIRGL_RESOURCE_FD_SHM) {
++       res->fd_type != VIRGL_RESOURCE_FD_SHM &&
++       res->fd_type != VIRGL_RESOURCE_METAL_HEAP) {
+       proxy_log("failed to attach res %d with fd_type %d", res_id, res->fd_type);
+       return;
+    }
+ 
+    enum virgl_resource_fd_type res_fd_type = res->fd_type;
+    int res_fd = res->fd;
++   void *res_ptr = res->metal_heap;
+    uint64_t res_size = res->map_size;
+    bool close_res_fd = false;
+-   if (res_fd_type == VIRGL_RESOURCE_FD_INVALID) {
+-      /* importable pipe resouce can only export as dma-buf */
+-      res_fd_type = virgl_resource_export_fd(res, &res_fd);
+-      if (res_fd_type != VIRGL_RESOURCE_FD_DMABUF) {
+-         /* close fd for unexpected fd type from succeeded export */
+-         if (res_fd_type != VIRGL_RESOURCE_FD_INVALID)
+-            close(res_fd);
+-         proxy_log("exported res %d to unexpected fd_type %d", res_id, res_fd_type);
+-         return;
+-      }
+-
+-      /* get the actual dma-buf size here because:
+-       * - pipe resource created by vrend has a zero map_size
+-       * - blob resource created by vrend can have non-zero fake map_size
+-       */
+-      res_size = lseek(res_fd, 0, SEEK_END);
++
++   if (res_fd_type == VIRGL_RESOURCE_METAL_HEAP) {
++      if (!res_size)
++         res_size = res->vulkan_info.allocation_size;
++   } else if (res_fd_type == VIRGL_RESOURCE_FD_INVALID) {
++#ifdef ENABLE_METAL
++      if (res->pipe_resource &&
++          vrend_renderer_resource_export_metal_heap(res->pipe_resource, &res_ptr, &res_size)) {
++         res_fd_type = VIRGL_RESOURCE_METAL_HEAP;
++      } else
++#endif
++      {
++         /* importable pipe resouce can only export as dma-buf */
++         res_fd_type = virgl_resource_export_fd(res, &res_fd);
++         if (res_fd_type != VIRGL_RESOURCE_FD_DMABUF) {
++            /* close fd for unexpected fd type from succeeded export */
++            if (res_fd_type != VIRGL_RESOURCE_FD_INVALID)
++               close(res_fd);
++            proxy_log("exported res %d to unexpected fd_type %d", res_id, res_fd_type);
++            return;
++         }
+ 
+-      close_res_fd = true;
++         /* get the actual dma-buf size here because:
++          * - pipe resource created by vrend has a zero map_size
++          * - blob resource created by vrend can have non-zero fake map_size
++          */
++         res_size = lseek(res_fd, 0, SEEK_END);
++
++         close_res_fd = true;
++      }
+    }
+ 
+    /* the proxy ignores iovs since transfer_3d is not supported */
+@@ -500,9 +521,15 @@
+       .res_id = res_id,
+       .fd_type = res_fd_type,
+       .size = res_size,
++      .res_ptr = res_ptr,
+    };
+-   if (!proxy_socket_send_request_with_fds(&ctx->socket, &req, sizeof(req), &res_fd, 1))
+-      proxy_log("failed to attach res %d", res_id);
++   if (res_fd_type == VIRGL_RESOURCE_METAL_HEAP) {
++      if (!proxy_socket_send_request(&ctx->socket, &req, sizeof(req)))
++         proxy_log("failed to attach metal res %d", res_id);
++   } else {
++      if (!proxy_socket_send_request_with_fds(&ctx->socket, &req, sizeof(req), &res_fd, 1))
++         proxy_log("failed to attach res %d", res_id);
++   }
+ 
+    if (res_fd >= 0 && close_res_fd)
+       close(res_fd);
+--- a/src/proxy/proxy_socket.c
++++ b/src/proxy/proxy_socket.c
+@@ -43,7 +43,7 @@
+ proxy_socket_pair(int out_fds[static 2])
+ {
+ #ifdef __APPLE__
+-   int type = SOCK_SEQPACKET;
++   int type = SOCK_STREAM;
+ #else
+    int type = SOCK_SEQPACKET;
+ #endif
+@@ -175,6 +175,9 @@
+          proxy_log("failed to receive message: %s", strerror(errno));
+          return false;
+       }
++      if (unlikely(s == 0)) {
++         return false;
++      }
+ 
+       if (state == SOCKET_STATE_FIRST_MSG) {
+          _msg_controllen = _msg.msg_controllen;
+@@ -186,8 +189,8 @@
+ 
+       if (unlikely(_msg.msg_flags & MSG_CTRUNC ||
+                    (socket->is_seqpacket &&
+-                     (_msg.msg_flags & MSG_TRUNC) ||
+-                      _msg.msg_iov[0].iov_len != (size_t)s))) {
++                    ((_msg.msg_flags & MSG_TRUNC) ||
++                     _msg.msg_iov[0].iov_len != (size_t)s)))) {
+          proxy_log("failed to receive message: truncated or incomplete");
+ 
+          int fd_count;
+--- a/src/venus/venus-protocol/vn_protocol_renderer_info.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_info.h
+@@ -12,7 +12,7 @@
+ 
+ struct vn_info_extension_table {
+    union {
+-      bool enabled[185];
++      bool enabled[186];
+       struct {
+          bool ARM_rasterization_order_attachment_access;
+          bool EXT_4444_formats;
+@@ -213,8 +213,8 @@
+ };
+ 
+ /* sorted by extension names for bsearch */
+-static const uint32_t _vn_info_extension_count = 185;
+-static const struct vn_info_extension _vn_info_extensions[185] = {
++static const uint32_t _vn_info_extension_count = 186;
++static const struct vn_info_extension _vn_info_extensions[186] = {
+    { "VK_ARM_rasterization_order_attachment_access", 343, 1 },
+    { "VK_EXT_4444_formats", 341, 1 },
+    { "VK_EXT_attachment_feedback_loop_dynamic_state", 525, 1 },
+@@ -241,6 +241,7 @@
+    { "VK_EXT_extended_dynamic_state3", 456, 2 },
+    { "VK_EXT_external_memory_acquire_unmodified", 454, 1 },
+    { "VK_EXT_external_memory_dma_buf", 126, 1 },
++   { "VK_EXT_external_memory_metal", 603, 1 },
+    { "VK_EXT_filter_cubic", 171, 3 },
+    { "VK_EXT_fragment_shader_interlock", 252, 1 },
+    { "VK_EXT_global_priority", 175, 2 },
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -315,7 +315,7 @@
+    return true;
+ }
+ 
+-static bool
++bool
+ vkr_context_import_resource_metal(struct vkr_context *ctx,
+                                   uint32_t res_id,
+                                   uint64_t blob_size,
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -143,6 +143,13 @@
+                             int fd,
+                             uint64_t size);
+ 
++bool
++vkr_context_import_resource_metal(struct vkr_context *ctx,
++                                  uint32_t res_id,
++                                  uint64_t blob_size,
++                                  enum virgl_resource_fd_type fd_type,
++                                  void *metal_heap);
++
+ void
+ vkr_context_destroy_resource(struct vkr_context *ctx, uint32_t res_id);
+ 
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -387,8 +387,8 @@
+          valid_fd_types = 1 << VIRGL_RESOURCE_FD_DMABUF;
+       } else if (physical_dev->is_metal_export_supported) {
+          assert(physical_dev->is_dma_buf_emulated);
+-         /* Align to 4KiB, which is what Linux expects */
+-         alloc_info->allocationSize = align(alloc_info->allocationSize, 0x1000);
++         /* Align to host page size (16 KiB on Apple Silicon) so QEMU HVF hv_vm_map succeeds */
++         alloc_info->allocationSize = align(alloc_info->allocationSize, getpagesize());
+          if (!export_info) {
+             local_export_info = (const VkExportMemoryAllocateInfo){
+                .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+@@ -403,6 +403,7 @@
+ 
+    if (export_info) {
+       if (physical_dev->is_dma_buf_emulated && physical_dev->is_metal_export_supported) {
++         alloc_info->allocationSize = align(alloc_info->allocationSize, getpagesize());
+          export_info->handleTypes &= ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+          export_info->handleTypes &= ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+          export_info->handleTypes |= VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT;
+--- a/src/venus/vkr_renderer.c
++++ b/src/venus/vkr_renderer.c
+@@ -236,6 +236,27 @@
+    return vkr_context_import_resource(ctx, res_id, fd_type, fd, size);
+ }
+ 
++bool
++vkr_renderer_import_resource_metal(uint32_t ctx_id,
++                                   uint32_t res_id,
++                                   enum virgl_resource_fd_type fd_type,
++                                   void *res_ptr,
++                                   uint64_t size)
++{
++   TRACE_FUNC();
++
++   assert(res_id);
++   assert(fd_type == VIRGL_RESOURCE_METAL_HEAP);
++   assert(res_ptr);
++   assert(size);
++
++   struct vkr_context *ctx = vkr_renderer_lookup_context(ctx_id);
++   if (!ctx)
++      return false;
++
++   return vkr_context_import_resource_metal(ctx, res_id, size, fd_type, res_ptr);
++}
++
+ void
+ vkr_renderer_destroy_resource(uint32_t ctx_id, uint32_t res_id)
+ {
+--- a/src/venus/vkr_renderer.h
++++ b/src/venus/vkr_renderer.h
+@@ -72,6 +72,13 @@
+                              int fd,
+                              uint64_t size);
+ 
++bool
++vkr_renderer_import_resource_metal(uint32_t ctx_id,
++                                   uint32_t res_id,
++                                   enum virgl_resource_fd_type fd_type,
++                                   void *res_ptr,
++                                   uint64_t size);
++
+ void
+ vkr_renderer_destroy_resource(uint32_t ctx_id, uint32_t res_id);
+ 
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -861,9 +861,13 @@
+ 
+    int ret;
+ 
+-   /* VIRGL_RENDERER_THREAD_SYNC is a hint and can be silently ignored */
++   /* VIRGL_RENDERER_THREAD_SYNC is a hint and can be silently ignored.
++    * Without eventfd (e.g. macOS), proxy_context_init_fencing() cannot spawn
++    * a sync thread, so also clear VIRGL_RENDERER_ASYNC_FENCE_CB so
++    * virgl_renderer_poll() retires Venus context fences instead of hanging
++    * guest drmSyncobjTimelineWait forever. */
+    if (!has_eventfd() || getenv("VIRGL_DISABLE_MT"))
+-      flags &= ~VIRGL_RENDERER_THREAD_SYNC;
++      flags &= ~(VIRGL_RENDERER_THREAD_SYNC | VIRGL_RENDERER_ASYNC_FENCE_CB);
+ 
+    if (state.client_initialized && (state.cookie != cookie ||
+                                     state.flags != flags ||
+@@ -979,8 +983,12 @@
+          renderer_flags |= VREND_USE_COMPAT_CONTEXT;
+       if (flags & VIRGL_RENDERER_USE_GLES)
+          renderer_flags |= VREND_USE_GLES;
+-      if (flags & VIRGL_RENDERER_VENUS)
++      if (flags & VIRGL_RENDERER_VENUS) {
+          renderer_flags |= VREND_USE_GBM_LAYOUT;
++#ifdef ENABLE_METAL
++         renderer_flags |= VREND_NATIVE_SHARE_TEXTURE;
++#endif
++      }
+ 
+       ret = vrend_renderer_init(&vrend_cbs, renderer_flags);
+       if (ret) {
+@@ -990,7 +998,7 @@
+       state.vrend_initialized = true;
+    }
+ 
+-   if (!state.proxy_initialized && (flags & VIRGL_RENDERER_RENDER_SERVER)) {
++   if (!state.proxy_initialized && (flags & (VIRGL_RENDERER_RENDER_SERVER | VIRGL_RENDERER_VENUS))) {
+       ret = proxy_renderer_init(&proxy_cbs, flags | VIRGL_RENDERER_NO_VIRGL);
+       if (ret) {
+          virgl_error("failed to initialize venus renderer");
+@@ -1362,6 +1370,16 @@
+ 
+ int virgl_renderer_resource_map_fixed(uint32_t res_handle, void *addr)
+ {
++#ifdef __APPLE__
++   /* macOS Hypervisor.framework (HVF) has no mmu_notifier, so overwriting a
++    * subrange of QEMU's pre-mapped hostmem_background with mmap(MAP_FIXED)
++    * does not update guest Stage-2 page tables. Return -EOPNOTSUPP so QEMU
++    * falls back to virgl_renderer_resource_map() + memory_region_add_subregion_overlap(),
++    * which triggers explicit hv_vm_map() calls for the blob's backing pages. */
++   (void)res_handle;
++   (void)addr;
++   return -EOPNOTSUPP;
++#endif
+    void *map = NULL;
+    struct virgl_context *ctx = NULL;
+    struct virgl_resource *res = virgl_resource_lookup(res_handle);
+@@ -1409,7 +1427,7 @@
+       return -EOPNOTSUPP;
+ 
+    if (map == MAP_FAILED)
+-      return -EINVAL;
++      return -EOPNOTSUPP;
+ 
+    return 0;
+ }
+--- a/src/vrend/vrend_metal.h
++++ b/src/vrend/vrend_metal.h
+@@ -30,10 +30,17 @@
+                                 const struct vrend_metal_texture_description *desc,
+                                 MTLTexture_id *tex);
+ 
++bool virgl_metal_create_texture_with_heap(MTLDevice_id device,
++                                          const struct vrend_metal_texture_description *desc,
++                                          MTLTexture_id *tex,
++                                          MTLHeap_id *heap,
++                                          uint64_t *heap_size);
++
+ bool virgl_metal_create_texture_from_heap(MTLHeap_id heap,
+                                           const struct vrend_metal_texture_description *desc,
+                                           MTLTexture_id *tex);
+ 
+ void virgl_metal_release_texture(MTLTexture_id tex);
++void virgl_metal_release_heap(MTLHeap_id heap);
+ 
+ #endif
+--- a/src/vrend/vrend_metal.m
++++ b/src/vrend/vrend_metal.m
+@@ -10,6 +10,7 @@
+ #include "pipe/p_state.h"
+ #include "util/u_math.h"
+ #include <Metal/Metal.h>
++#include <unistd.h>
+ 
+ struct metal_format_conversion {
+    uint32_t virgl_format;
+@@ -145,21 +146,101 @@
+    return descriptor;
+ }
+ 
+-bool virgl_metal_create_texture(MTLDevice_id device,
+-                                const struct vrend_metal_texture_description *desc,
+-                                MTLTexture_id *tex)
++static NSUInteger metal_pixel_format_bpp(MTLPixelFormat fmt)
+ {
++   switch (fmt) {
++   case MTLPixelFormatR8Unorm:
++      return 1;
++   case MTLPixelFormatR16Unorm:
++   case MTLPixelFormatRG8Unorm:
++      return 2;
++   case MTLPixelFormatRGBA8Unorm:
++   case MTLPixelFormatRGBA8Unorm_sRGB:
++   case MTLPixelFormatBGRA8Unorm:
++   case MTLPixelFormatBGRA8Unorm_sRGB:
++   case MTLPixelFormatRGB10A2Unorm:
++   case MTLPixelFormatRG16Unorm:
++      return 4;
++   case MTLPixelFormatRGBA16Float:
++      return 8;
++   case MTLPixelFormatRGBA32Float:
++      return 16;
++   default:
++      return 0;
++   }
++}
++
++bool virgl_metal_create_texture_with_heap(MTLDevice_id device,
++                                          const struct vrend_metal_texture_description *desc,
++                                          MTLTexture_id *tex,
++                                          MTLHeap_id *heap,
++                                          uint64_t *heap_size)
++{
+    id<MTLDevice> mtl_device = (id<MTLDevice>)device;
+    MTLTextureDescriptor *descriptor = new_descriptor(desc);
+-   if (descriptor) {
+-      *tex = [mtl_device newTextureWithDescriptor:descriptor];
+-      [descriptor release];
+-      return true;
++   *tex = nil;
++   if (heap)
++      *heap = nil;
++   if (heap_size)
++      *heap_size = 0;
++
++   if (!descriptor)
++      return false;
++
++   NSUInteger bpp = metal_pixel_format_bpp(descriptor.pixelFormat);
++   if (heap && bpp > 0 && desc->width > 0 && desc->height > 0) {
++      NSUInteger deviceAlignment = [mtl_device minimumLinearTextureAlignmentForPixelFormat:descriptor.pixelFormat];
++      NSUInteger rawRow = desc->stride ? desc->stride : (desc->width * bpp);
++      NSUInteger bytesPerRow = align(rawRow, deviceAlignment);
++      NSUInteger bufLen = bytesPerRow * desc->height;
++      MTLResourceOptions resOpts = MTLResourceStorageModeShared | MTLResourceCPUCacheModeDefaultCache;
++      descriptor.resourceOptions = resOpts;
++
++      MTLSizeAndAlign sa = [mtl_device heapBufferSizeAndAlignWithLength:bufLen options:resOpts];
++      NSUInteger allocSize = align(sa.size > bufLen ? sa.size : bufLen, (NSUInteger)getpagesize());
++
++      MTLHeapDescriptor *heapDesc = [MTLHeapDescriptor new];
++      heapDesc.type = MTLHeapTypePlacement;
++      heapDesc.size = allocSize;
++      heapDesc.resourceOptions = resOpts;
++      heapDesc.hazardTrackingMode = MTLHazardTrackingModeTracked;
++      id<MTLHeap> mtl_heap = [mtl_device newHeapWithDescriptor:heapDesc];
++      [heapDesc release];
++
++      if (mtl_heap) {
++         id<MTLBuffer> mtl_buffer = [mtl_heap newBufferWithLength:bufLen
++                                                          options:mtl_heap.resourceOptions
++                                                           offset:0];
++         if (mtl_buffer) {
++            id<MTLTexture> mtl_tex = [mtl_buffer newTextureWithDescriptor:descriptor
++                                                                   offset:0
++                                                              bytesPerRow:bytesPerRow];
++            [mtl_buffer release];
++            if (mtl_tex) {
++               *tex = mtl_tex;
++               *heap = mtl_heap;
++               if (heap_size)
++                  *heap_size = allocSize;
++               [descriptor release];
++               return true;
++            }
++         }
++         [mtl_heap release];
++      }
+    }
+ 
+-   return false;
++   *tex = [mtl_device newTextureWithDescriptor:descriptor];
++   [descriptor release];
++   return !!*tex;
+ }
+ 
++bool virgl_metal_create_texture(MTLDevice_id device,
++                                const struct vrend_metal_texture_description *desc,
++                                MTLTexture_id *tex)
++{
++   return virgl_metal_create_texture_with_heap(device, desc, tex, NULL, NULL);
++}
++
+ bool virgl_metal_create_texture_from_heap(MTLHeap_id heap,
+                                           const struct vrend_metal_texture_description *desc,
+                                           MTLTexture_id *tex)
+@@ -200,3 +281,10 @@
+ 
+    [mtl_texture release];
+ }
++
++void virgl_metal_release_heap(MTLHeap_id heap)
++{
++   id<MTLHeap> mtl_heap = (id<MTLHeap>)heap;
++
++   [mtl_heap release];
++}
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -8751,17 +8751,20 @@
+ {
+ #if defined(ENABLE_METAL) && defined(HAVE_EPOXY_EGL_H)
+    MTLTexture_id tex = NULL;
++   MTLHeap_id heap = NULL;
++   uint64_t heap_size = 0;
+ 
+    if (!vrend_state.native_share_texture)
+       return;
+ 
+-   if ((gr->base.bind & VIRGL_RES_BIND_SCANOUT) == 0)
++   if ((gr->base.bind & (VIRGL_RES_BIND_SCANOUT | VIRGL_RES_BIND_SHARED)) == 0)
+       return;
+ 
+-   if (gr->base.depth0 != 1 || gr->base.last_level != 0 || gr->base.nr_samples > 1)
++   if (gr->base.target != PIPE_TEXTURE_2D || gr->base.depth0 != 1 ||
++       gr->base.last_level != 0 || gr->base.nr_samples > 1)
+       return;
+ 
+-   if (!virgl_egl_metal_create_texture(egl, &gr->base, format, &tex))
++   if (!virgl_egl_metal_create_texture_with_heap(egl, &gr->base, format, &tex, &heap, &heap_size))
+       goto fail;
+ 
+    gr->egl_image = virgl_egl_metal_image_from_texture(egl, tex);
+@@ -8769,6 +8772,8 @@
+       goto fail;
+ 
+    gr->metal_texture = tex;
++   gr->metal_heap = heap;
++   gr->metal_heap_size = heap_size;
+ 
+    gr->storage_bits |= VREND_STORAGE_NATIVE_TEXTURE;
+    gr->storage_bits |= VREND_STORAGE_EGL_IMAGE;
+@@ -8776,8 +8781,12 @@
+ 
+ fail:
+    if (tex)
+-      virgl_metal_release_texture(gr->metal_texture);
++      virgl_metal_release_texture(tex);
++   if (heap)
++      virgl_metal_release_heap(heap);
+    gr->metal_texture = NULL;
++   gr->metal_heap = NULL;
++   gr->metal_heap_size = 0;
+ #endif
+ }
+ 
+@@ -9157,6 +9166,8 @@
+ #ifdef ENABLE_METAL
+    if (res->metal_texture)
+       virgl_metal_release_texture(res->metal_texture);
++   if (res->metal_heap)
++      virgl_metal_release_heap(res->metal_heap);
+ #endif
+    free(res);
+ }
+@@ -13758,6 +13769,20 @@
+       return NULL;
+    else
+       return res->metal_texture;
++}
++
++bool
++vrend_renderer_resource_export_metal_heap(struct pipe_resource *pres,
++                                          MTLHeap_id *out_heap,
++                                          uint64_t *out_size)
++{
++   struct vrend_resource *res = (struct vrend_resource *)pres;
++   if (!res || !res->metal_heap || !res->metal_heap_size)
++      return false;
++
++   *out_heap = res->metal_heap;
++   *out_size = res->metal_heap_size;
++   return true;
+ }
+ #endif
+ 
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -112,6 +112,8 @@
+ #endif
+ #ifdef ENABLE_METAL
+    MTLTexture_id metal_texture;
++   MTLHeap_id metal_heap;
++   uint64_t metal_heap_size;
+ #endif
+ 
+    uint64_t size;
+@@ -661,6 +663,10 @@
+ #ifdef ENABLE_METAL
+ MTLTexture_id
+ vrend_renderer_resource_metal_texture(struct pipe_resource *pres);
++bool
++vrend_renderer_resource_export_metal_heap(struct pipe_resource *pres,
++                                          MTLHeap_id *out_heap,
++                                          uint64_t *out_size);
+ #endif
+ 
+ #endif
+--- a/src/vrend/vrend_winsys_egl.c
++++ b/src/vrend/vrend_winsys_egl.c
+@@ -623,8 +623,9 @@
+ }
+ 
+ #ifdef ENABLE_METAL
+-bool virgl_egl_metal_create_texture(struct virgl_egl *egl, struct pipe_resource *res,
+-                                    uint32_t format, MTLTexture_id *tex)
++bool virgl_egl_metal_create_texture_with_heap(struct virgl_egl *egl, struct pipe_resource *res,
++                                              uint32_t format, MTLTexture_id *tex,
++                                              MTLHeap_id *heap, uint64_t *heap_size)
+ {
+    MTLDevice_id device = egl->metal_device;
+    struct vrend_metal_texture_description desc = {
+@@ -635,9 +636,15 @@
+       .format = format,
+    };
+ 
+-   return virgl_metal_create_texture(device, &desc, tex);
++   return virgl_metal_create_texture_with_heap(device, &desc, tex, heap, heap_size);
+ }
+ 
++bool virgl_egl_metal_create_texture(struct virgl_egl *egl, struct pipe_resource *res,
++                                    uint32_t format, MTLTexture_id *tex)
++{
++   return virgl_egl_metal_create_texture_with_heap(egl, res, format, tex, NULL, NULL);
++}
++
+ EGLImageKHR
+ virgl_egl_metal_image_from_texture(struct virgl_egl *egl, MTLTexture_id tex)
+ {
+--- a/src/vrend/vrend_winsys_egl.h
++++ b/src/vrend/vrend_winsys_egl.h
+@@ -110,6 +110,9 @@
+ #ifdef ENABLE_METAL
+ bool virgl_egl_metal_create_texture(struct virgl_egl *egl, struct pipe_resource *res,
+                                     uint32_t format, MTLTexture_id *tex);
++bool virgl_egl_metal_create_texture_with_heap(struct virgl_egl *egl, struct pipe_resource *res,
++                                              uint32_t format, MTLTexture_id *tex,
++                                              MTLHeap_id *heap, uint64_t *heap_size);
+ EGLImageKHR virgl_egl_metal_image_from_texture(struct virgl_egl *egl, MTLTexture_id tex);
+ #endif
+ 

@@ -20,7 +20,7 @@ import GameController
 
 @MainActor
 final class GamepadBridge {
-    weak var session: ScrcpySession? {
+    weak var session: (any AndroidWindowSession)? {
         didSet { if session == nil { active = false; slots.removeAll() } }
     }
     private var slots: [ObjectIdentifier: UInt16] = [:]

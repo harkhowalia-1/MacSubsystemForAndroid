@@ -598,6 +598,13 @@ struct AdvancedSettingsView: View {
                 Text("For troubleshooting: shows Android's home screen in a separate window. Takes effect when Android restarts.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                Toggle("Hardware 3D graphics (Metal via Venus)", isOn: $settings.hardwareGPU)
+                    .disabled(!VirtualMachine.hasHardwareGPU)
+                Text(VirtualMachine.hasHardwareGPU
+                     ? "Uses Apple Silicon Metal via virtio-gpu Venus for hardware-accelerated Vulkan and OpenGL ES in Android. Turn off to fall back to CPU SwiftShader rendering. Takes effect when Android restarts."
+                     : "Unavailable in this QEMU build (requires bundled virtio-gpu-gl QEMU).")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
             } header: {
                 Text("Developer")
             }
@@ -614,7 +621,17 @@ struct AdvancedSettingsView: View {
                     .frame(maxWidth: 260)
                 }
                 Toggle("Show Android's on-screen keyboard", isOn: $settings.showSoftKeyboard)
-                Text("Both apply to app windows opened from now on.")
+                Picker("Display transport", selection: $settings.displayTransport) {
+                    Text("Automatic (Raw SHM if available)").tag("auto")
+                    Text("Raw SHM (lossless Metal)").tag("shm")
+                    Text("scrcpy (H.264 / HEVC)").tag("scrcpy")
+                }
+                Picker("Streaming codec", selection: $settings.scrcpyVideoCodec) {
+                    Text("Automatic (HEVC if available)").tag("auto")
+                    Text("H.264").tag("h264")
+                    Text("HEVC (H.265)").tag("h265")
+                }
+                Text("Applies to app windows opened from now on.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } header: {

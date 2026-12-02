@@ -24,6 +24,7 @@ final class VirtualMachine: @unchecked Sendable {
         var adbPort: UInt16
         var showDisplay: Bool
         var microphone: Bool
+        var hardwareGPU: Bool = true
     }
 
     enum Failure: LocalizedError {
@@ -78,6 +79,76 @@ final class VirtualMachine: @unchecked Sendable {
         return output.split(separator: "\n").contains { $0.trimmingCharacters(in: .whitespaces) == "sdl" }
     }()
 
+    /// True when this QEMU binary includes `ivshmem-plain` for zero-copy Stage 5
+    /// shared-memory frame transfers (gracefully skipped when absent, e.g., stock macOS QEMU).
+    static let hasIvshmemPlain: Bool = {
+        deviceHelpOutput.contains("\"ivshmem-plain\"")
+    }()
+
+    /// True when this QEMU binary includes `nvdimm` (present in stock Homebrew QEMU),
+    /// allowing zero-copy 256 MiB host-guest shared memory via `/dev/block/pmem0` (`OF_PMEM`).
+    static let hasNvdimm: Bool = {
+        deviceHelpOutput.contains("\"nvdimm\"")
+    }()
+
+    /// True when either `ivshmem-plain` or `nvdimm` shared-memory transport is available.
+    static var hasSharedMemory: Bool { hasIvshmemPlain || hasNvdimm }
+
+    /// True when this QEMU binary includes `virtio-gpu-gl-pci` (virglrenderer + ANGLE Metal).
+    static let hasVirtioGpuGL: Bool = {
+        deviceHelpOutput.contains("\"virtio-gpu-gl-pci\"")
+    }()
+
+    /// True when `virtio-gpu-gl-pci` supports Venus Vulkan pass-through (`venus=true,blob=true`).
+    static let hasVenus: Bool = {
+        guard hasVirtioGpuGL, let qemu = qemuSystem else { return false }
+        let process = Process()
+        process.executableURL = qemu
+        process.arguments = ["-device", "virtio-gpu-gl-pci,help"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        guard (try? process.run()) != nil else { return false }
+        let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        process.waitUntilExit()
+        return output.contains("venus=")
+    }()
+
+    /// Vulkan ICD manifest for Venus (bundled KosmicKrisp Vulkan-on-Metal, or Homebrew MoltenVK).
+    static var vulkanICDURL: URL? {
+        let candidates = [
+            Bundle.main.resourceURL?.appendingPathComponent("qemu/vulkan/icd.d/libkosmickrisp_icd.json"),
+            URL(fileURLWithPath: "/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json"),
+            URL(fileURLWithPath: "/usr/local/etc/vulkan/icd.d/MoltenVK_icd.json"),
+        ].compactMap { $0 }
+        return candidates.first { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    /// True when hardware 3D GPU acceleration via virtio-gpu-gl is supported by this QEMU build.
+    static var hasHardwareGPU: Bool { hasVirtioGpuGL }
+
+    static func usesHardwareGPU(for c: Configuration) -> Bool {
+        c.hardwareGPU && hasVirtioGpuGL
+    }
+
+    static func usesVenus(for c: Configuration) -> Bool {
+        usesHardwareGPU(for: c) && hasVenus && vulkanICDURL != nil
+    }
+
+    private static let deviceHelpOutput: String = {
+        guard let qemu = qemuSystem else { return "" }
+        let process = Process()
+        process.executableURL = qemu
+        process.arguments = ["-device", "help"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = Pipe()
+        guard (try? process.run()) != nil else { return "" }
+        let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        process.waitUntilExit()
+        return output
+    }()
+
     private static func helper(_ name: String) -> URL? {
         let candidates = [
             Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/\(name)"),
@@ -113,10 +184,32 @@ final class VirtualMachine: @unchecked Sendable {
         let log = try FileHandle(forWritingTo: Self.logURL)
         logHandle = log
         let arguments = Self.arguments(for: configuration, firmware: firmware)
-        log.write(Data(("qemu-system-aarch64 " + arguments.joined(separator: " ") + "\n\n").utf8))
+        var env = ProcessInfo.processInfo.environment
+        if Self.usesHardwareGPU(for: configuration) {
+            if let icd = Self.vulkanICDURL {
+                env["VK_DRIVER_FILES"] = icd.path
+                env["VK_ICD_FILENAMES"] = icd.path
+            }
+            if !configuration.showDisplay {
+                env["MAS_QEMU_HEADLESS_COCOA"] = "1"
+            } else {
+                env.removeValue(forKey: "MAS_QEMU_HEADLESS_COCOA")
+            }
+            let frameworksDir = qemu.deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("Frameworks/qemu").path
+            if FileManager.default.fileExists(atPath: frameworksDir) {
+                let existing = env["DYLD_FALLBACK_LIBRARY_PATH"]
+                env["DYLD_FALLBACK_LIBRARY_PATH"] = existing.map { "\(frameworksDir):\($0)" } ?? frameworksDir
+            }
+        }
+        let gpuSummary = Self.usesVenus(for: configuration)
+            ? "virtio-gpu-gl Venus (ICD: \(Self.vulkanICDURL?.path ?? "none"), headless=\(!configuration.showDisplay))"
+            : (Self.usesHardwareGPU(for: configuration) ? "virtio-gpu-gl virgl" : "virtio-gpu 2D")
+        log.write(Data(("# GPU: \(gpuSummary)\nqemu-system-aarch64 " + arguments.joined(separator: " ") + "\n\n").utf8))
 
         process.executableURL = qemu
         process.arguments = arguments
+        process.environment = env
         process.currentDirectoryURL = SubsystemPaths.vm
         process.standardOutput = log
         process.standardError = log
@@ -148,16 +241,27 @@ final class VirtualMachine: @unchecked Sendable {
     static func arguments(for c: Configuration, firmware: URL) -> [String] {
         // QEMU's Core Audio backend can't record (max_voices_in = 0); SDL can, and plays too.
         let recording = c.microphone && hasSDLAudio
+        let shmFileExists = FileManager.default.fileExists(atPath: VTSharedMemoryPool.fileURL.path)
+        let dispShmExists = FileManager.default.fileExists(atPath: MASDisplayShmPool.fileURL.path)
+        let useIvshmem = hasIvshmemPlain && shmFileExists
+        let useNvdimm = !useIvshmem && hasNvdimm && (shmFileExists || dispShmExists)
+        // LineageOS 24's arm64 kernel enables CONFIG_OF_PMEM (Device Tree) rather than
+        // CONFIG_ACPI_NFIT, so booting QEMU virt with `nvdimm=on,acpi=off` exposes the
+        // VideoToolbox and Display shared memory pools as `/dev/block/pmem0` / `pmem1`.
+        let machineArg = useNvdimm ? "virt,nvdimm=on,acpi=off" : "virt"
+        let memoryArg = useNvdimm
+            ? "\(c.memoryMB)M,slots=3,maxmem=\(c.memoryMB + 768)M"
+            : "\(c.memoryMB)"
         var args: [String] = [
             "-name", AppConfig.displayName,
-            "-machine", "virt",
+            "-machine", machineArg,
             // What Android reports as the manufacturer and model (instead of "QEMU Virtual Machine").
             "-smbios", "type=1,manufacturer=\(Self.smbios(AppConfig.displayName)),product=\(Self.smbios(AppConfig.deviceName)),family=\(Self.smbios(AppConfig.shortName)),version=\(Self.smbios(AppConfig.version))",
             "-smbios", "type=2,manufacturer=\(Self.smbios(AppConfig.displayName)),product=\(Self.smbios(AppConfig.deviceName))",
             "-accel", "hvf",
             "-cpu", "host",
             "-smp", "\(c.cpuCount)",
-            "-m", "\(c.memoryMB)",
+            "-m", memoryArg,
             "-nodefaults",
             "-L", firmware.deletingLastPathComponent().path,
             "-pidfile", pidURL.path,
@@ -178,23 +282,70 @@ final class VirtualMachine: @unchecked Sendable {
             // Lets the performance modes hand unused memory back to macOS while Android runs.
             "-device", "virtio-balloon-pci,deflate-on-oom=on",
             "-qmp", "unix:\(QMPClient.socketURL.path),server=on,wait=off",
-            "-device", "virtio-serial",
+            // Virtio-serial channels for VideoToolbox MediaCodec and raw SHM display streaming.
+            "-device", "virtio-serial-pci,id=virtio-serial0",
+            "-chardev", "socket,id=vt_chardev,path=\(Self.smbios(VideoToolboxBridge.socketURL.path)),server=off,reconnect-ms=500",
+            "-device", "virtserialport,bus=virtio-serial0.0,chardev=vt_chardev,name=\(VTProtocolConstants.virtioPortName)",
+            "-chardev", "socket,id=disp_chardev,path=\(Self.smbios(MASDisplayBridge.guestSocketURL.path)),server=off,reconnect-ms=500",
+            "-device", "virtserialport,bus=virtio-serial0.0,chardev=disp_chardev,name=\(MASDisplayConstants.virtioPortName)",
             "-serial", "file:\(consoleURL.path)",
+        ]
+        if useIvshmem {
+            args += [
+                "-object", "memory-backend-file,id=vt_shm,share=on,mem-path=\(Self.smbios(VTSharedMemoryPool.fileURL.path)),size=\(VTSharedMemoryPool.defaultRegionSize)",
+                "-device", "ivshmem-plain,memdev=vt_shm",
+            ]
+        } else if useNvdimm {
+            if shmFileExists {
+                args += [
+                    "-object", "memory-backend-file,id=vt_shm,share=on,mem-path=\(Self.smbios(VTSharedMemoryPool.fileURL.path)),size=\(VTSharedMemoryPool.defaultRegionSize)",
+                    "-device", "nvdimm,id=nvdimm0,memdev=vt_shm",
+                ]
+            }
+            if dispShmExists {
+                args += [
+                    "-object", "memory-backend-file,id=disp_shm,share=on,mem-path=\(Self.smbios(MASDisplayShmPool.fileURL.path)),size=\(MASDisplayConstants.shmRegionSize)",
+                    "-device", "nvdimm,id=nvdimm1,memdev=disp_shm",
+                ]
+            }
+        }
+        args += [
             "-audiodev", recording ? "sdl,id=audio0" : "coreaudio,id=audio0",
             "-device", "intel-hda",
             "-device", recording ? "hda-duplex,audiodev=audio0" : "hda-output,audiodev=audio0",
-            // The main display only hosts Android's own launcher; app windows use virtual displays.
-            "-device", "virtio-gpu-pci,xres=1080,yres=1920",
         ]
-        if c.showDisplay {
-            args += [
-                "-display", "cocoa,show-cursor=on",
-                "-device", "qemu-xhci,id=usb-bus",
-                "-device", "usb-tablet,bus=usb-bus.0",
-                "-device", "usb-kbd,bus=usb-bus.0",
-            ]
+        if usesHardwareGPU(for: c) {
+            if usesVenus(for: c) {
+                // Hardware 3D GPU via virtio-gpu Venus (Vulkan -> Apple Silicon Metal via KosmicKrisp + ANGLE).
+                // Pinned at PCI slot 0x0c to match vendor SELinux sysfs_gpu genfs_contexts under acpi=off.
+                args += ["-device", "virtio-gpu-gl-pci,addr=0x0c,xres=1080,yres=1920,blob=true,venus=true,hostmem=2048M"]
+            } else {
+                args += ["-device", "virtio-gpu-gl-pci,addr=0x0c,xres=1080,yres=1920"]
+            }
+            if c.showDisplay {
+                args += [
+                    "-display", "cocoa,gl=es,show-cursor=on",
+                    "-device", "qemu-xhci,id=usb-bus",
+                    "-device", "usb-tablet,bus=usb-bus.0",
+                    "-device", "usb-kbd,bus=usb-bus.0",
+                ]
+            } else {
+                // Headless Cocoa EGL Metal context (MAS_QEMU_HEADLESS_COCOA=1 suppresses Dock icon & window).
+                args += ["-display", "cocoa,gl=es"]
+            }
         } else {
-            args += ["-display", "none"]
+            // The main display only hosts Android's own launcher; app windows use virtual displays.
+            args += ["-device", "virtio-gpu-pci,addr=0x0c,xres=1080,yres=1920"]
+            if c.showDisplay {
+                args += [
+                    "-display", "cocoa,show-cursor=on",
+                    "-device", "qemu-xhci,id=usb-bus",
+                    "-device", "usb-tablet,bus=usb-bus.0",
+                    "-device", "usb-kbd,bus=usb-bus.0",
+                ]
+            } else {
+                args += ["-display", "none"]
+            }
         }
         return args
     }

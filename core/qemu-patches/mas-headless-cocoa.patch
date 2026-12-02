@@ -1,0 +1,59 @@
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -103,6 +103,7 @@
+ static NSTextField *pauseLabel;
+ 
+ static bool allow_events;
++static bool mas_headless_cocoa;
+ 
+ static NSInteger cbchangecount = -1;
+ static QemuClipboardInfo *cbinfo;
+@@ -1436,8 +1437,10 @@
+         [window setCollectionBehavior:NSWindowCollectionBehaviorFullScreenPrimary];
+         [window setTitle:qemu_name ? [NSString stringWithFormat:@"QEMU %s", qemu_name] : @"QEMU"];
+         [window setContentView:cocoaView];
+-        [window makeKeyAndOrderFront:self];
+-        [window center];
++        if (!mas_headless_cocoa) {
++            [window makeKeyAndOrderFront:self];
++            [window center];
++        }
+         [window setDelegate: self];
+ 
+         /* Used for displaying pause on the screen */
+@@ -2352,6 +2355,10 @@
+     cocoa_refresh(dcl);
+ 
+     if (gl_dirty) {
++        if (mas_headless_cocoa) {
++            gl_dirty = false;
++            return;
++        }
+ 
+ #ifdef CONFIG_EGL
+ #ifdef USE_METAL
+@@ -2465,12 +2472,20 @@
+ 
+     COCOA_DEBUG("qemu_cocoa: cocoa_display_init\n");
+ 
+-    // Pull this console process up to being a fully-fledged graphical
+-    // app with a menubar and Dock icon
+-    ProcessSerialNumber psn = { 0, kCurrentProcess };
+-    TransformProcessType(&psn, kProcessTransformToForegroundApplication);
++    const char *headless_env = getenv("MAS_QEMU_HEADLESS_COCOA");
++    mas_headless_cocoa = (headless_env != NULL && headless_env[0] == '1');
+ 
++    if (!mas_headless_cocoa) {
++        // Pull this console process up to being a fully-fledged graphical
++        // app with a menubar and Dock icon
++        ProcessSerialNumber psn = { 0, kCurrentProcess };
++        TransformProcessType(&psn, kProcessTransformToForegroundApplication);
++    }
++
+     [QemuApplication sharedApplication];
++    if (mas_headless_cocoa) {
++        [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
++    }
+ 
+     dcl.con = qemu_console_lookup_default();
+     kbd = qkbd_state_init(dcl.con);

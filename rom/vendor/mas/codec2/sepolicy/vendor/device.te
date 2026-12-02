@@ -1,0 +1,2 @@
+# Mac Android Subsystem - device type for the VideoToolbox virtio-serial port.
+type mas_vt_device, dev_type;

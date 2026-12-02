@@ -1,0 +1,5 @@
+# Mac Android Subsystem - Grant mas-windowd (running in shell domain) client
+# access to vendor.mas.display.IMasDisplayTransport/default and allow the HAL
+# server to read/mmap memfd buffers allocated by shell.
+hal_client_domain(shell, hal_mas_display)
+allow hal_mas_display_server appdomain_tmpfs:file { getattr read map };

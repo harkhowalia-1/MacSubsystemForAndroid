@@ -1,0 +1,2 @@
+# Mac Android Subsystem - Public HAL attribute for the raw SHM display transport.
+hal_attribute(mas_display);

@@ -1,0 +1,9 @@
+# Mac Android Subsystem - Binder and service_manager rules for hal_mas_display.
+hal_attribute_service(hal_mas_display, hal_mas_display_service)
+add_service(hal_mas_display_server, hal_mas_display_service)
+
+binder_call(hal_mas_display_client, hal_mas_display_server)
+binder_call(hal_mas_display_server, hal_mas_display_client)
+
+# Allow vendor transport to map memfd staging buffers transferred over Binder.
+allow hal_mas_display_server hal_mas_display_client:fd use;
