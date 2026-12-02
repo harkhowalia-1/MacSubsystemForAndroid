@@ -55,6 +55,16 @@ enum AppCatalog {
         return Result(apps: visible, added: added, removed: removed)
     }
 
+    /// Rebuild any stale Mac launchers using the cached app list and icons (works even while Android is off).
+    static func refreshCachedLaunchers() {
+        let launchers = LauncherGenerator.existing()
+        for app in AppStore.load() {
+            if let bundle = launchers[app.package], !LauncherGenerator.needsUpdate(bundle, for: app) { continue }
+            let iconURL = SubsystemPaths.icon(for: app.package)
+            _ = try? LauncherGenerator.create(for: app, iconPNG: FileManager.default.fileExists(atPath: iconURL.path) ? iconURL : nil)
+        }
+    }
+
     /// Open an Android app in its own window by launching its Mac launcher.
     @MainActor
     static func open(package: String) {

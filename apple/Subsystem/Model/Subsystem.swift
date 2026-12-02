@@ -743,4 +743,13 @@ final class Subsystem: ObservableObject {
         LauncherGenerator.removeAll()
         syncApps()
     }
+
+    /// Refresh launchers whose generation changed (e.g. toggling the Android icon badge).
+    func refreshLaunchers() {
+        if adb != nil {
+            syncApps()
+        } else {
+            work.async { AppCatalog.refreshCachedLaunchers() }
+        }
+    }
 }

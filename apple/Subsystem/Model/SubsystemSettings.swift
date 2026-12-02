@@ -51,6 +51,8 @@ final class SubsystemSettings: ObservableObject {
     @Published var showSoftKeyboard: Bool { didSet { defaults.set(showSoftKeyboard, forKey: "showSoftKeyboard") } }
     @Published var displayDensity: Double { didSet { defaults.set(displayDensity, forKey: "displayDensity") } }
     @Published var notifications: Bool { didSet { defaults.set(notifications, forKey: "notifications") } }
+    /// Overlay a small green Android robot badge on each generated Mac app launcher icon.
+    @Published var badgeAppIcons: Bool { didSet { defaults.set(badgeAppIcons, forKey: "badgeAppIcons") } }
     @Published var performanceMode: PerformanceMode {
         didSet { defaults.set(performanceMode.rawValue, forKey: "performanceMode") }
     }
@@ -79,6 +81,7 @@ final class SubsystemSettings: ObservableObject {
         showSoftKeyboard = defaults.bool(forKey: "showSoftKeyboard")
         displayDensity = defaults.object(forKey: "displayDensity") as? Double ?? 1.0
         notifications = defaults.object(forKey: "notifications") as? Bool ?? true
+        badgeAppIcons = defaults.object(forKey: "badgeAppIcons") as? Bool ?? true
         performanceMode = PerformanceMode(saved: defaults.string(forKey: "performanceMode") ?? "") ?? .smart
         controllers = defaults.object(forKey: "controllers") as? Bool ?? true
         autoCleanup = defaults.object(forKey: "autoCleanup") as? Bool ?? true

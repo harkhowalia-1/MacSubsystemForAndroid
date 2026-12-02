@@ -11,6 +11,10 @@
 // icon, ⌘-Tab entry and menu bar. Bundles are signed ad hoc on this Mac; files we
 // write aren't quarantined, so Gatekeeper lets them run.
 //
+// The Android robot is reproduced or modified from work created and shared by
+// Google and used according to terms described in the Creative Commons 3.0
+// Attribution License.
+//
 // Licensed under the GNU General Public License v3 or later.
 
 import AppKit
@@ -34,12 +38,19 @@ enum LauncherGenerator {
         Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/AndroidAppHost")
     }
 
-    /// Changes whenever the Subsystem (and so the window host) is updated, so launchers are rebuilt.
+    /// Whether generated launcher icons carry the green Android badge in the bottom-right corner.
+    static var showIconBadge: Bool {
+        UserDefaults.standard.object(forKey: "badgeAppIcons") as? Bool ?? true
+    }
+
+    /// Changes whenever the Subsystem (and so the window host) or icon badge setting is updated,
+    /// so launchers are rebuilt.
     static var generation: String {
         let attributes = try? FileManager.default.attributesOfItem(atPath: hostExecutable.path)
         let size = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
         let modified = Int((attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)
-        return "\(AppConfig.version)-\(size)-\(modified)"
+        let badge = showIconBadge ? "badge1" : "plain"
+        return "\(AppConfig.version)-\(size)-\(modified)-\(badge)"
     }
 
     /// Existing launchers, keyed by Android package.
@@ -113,6 +124,7 @@ enum LauncherGenerator {
 
         try sign(bundle)
         LSRegisterURL(bundle as CFURL, true)
+        NSWorkspace.shared.noteFileSystemChanged(bundle.path)
         return bundle
     }
 
@@ -140,19 +152,19 @@ enum LauncherGenerator {
 
     /// Adaptive icons arrive as full-bleed layers: crop to the visible area and use
     /// the Mac's rounded-square grid. Legacy icons sit on a light tile.
-    static func writeICNS(_ icon: CGImage, adaptive: Bool, to url: URL) {
+    static func writeICNS(_ icon: CGImage, adaptive: Bool, badge: Bool = showIconBadge, to url: URL) {
         let sizes = [16, 32, 64, 128, 256, 512, 1024]
         guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.icns.identifier as CFString,
                                                                 sizes.count, nil) else { return }
         for size in sizes {
-            if let tile = macIcon(icon, adaptive: adaptive, size: size) {
+            if let tile = macIcon(icon, adaptive: adaptive, size: size, badge: badge) {
                 CGImageDestinationAddImage(destination, tile, nil)
             }
         }
         CGImageDestinationFinalize(destination)
     }
 
-    static func macIcon(_ icon: CGImage, adaptive: Bool, size: Int) -> CGImage? {
+    static func macIcon(_ icon: CGImage, adaptive: Bool, size: Int, badge: Bool = showIconBadge) -> CGImage? {
         let s = CGFloat(size)
         guard let context = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0,
                                       space: CGColorSpaceCreateDeviceRGB(),
@@ -187,7 +199,92 @@ enum LauncherGenerator {
             context.draw(icon, in: tile.insetBy(dx: tile.width * 0.12, dy: tile.height * 0.12))
         }
         context.restoreGState()
+
+        if badge && size >= 32 {
+            drawAndroidBadge(in: context, size: s)
+        }
         return context.makeImage()
+    }
+
+    /// Draws a circular white badge with a green Android robot head in the bottom-right corner
+    /// so Android app launchers stand out from native Mac apps in Launchpad, Dock and Spotlight.
+    private static func drawAndroidBadge(in context: CGContext, size s: CGFloat) {
+        let radius = s * 148 / 1024
+        let center = CGPoint(x: s * 796 / 1024, y: s * 228 / 1024)
+        let badgeRect = CGRect(x: center.x - radius, y: center.y - radius,
+                               width: radius * 2, height: radius * 2)
+
+        // White circular backing with a soft drop shadow for contrast on dark or colorful icons.
+        context.saveGState()
+        context.setShadow(offset: CGSize(width: 0, height: -s * 0.012), blur: s * 0.024,
+                          color: CGColor(gray: 0, alpha: 0.34))
+        context.setFillColor(CGColor(gray: 1, alpha: 0.98))
+        context.fillEllipse(in: badgeRect)
+        context.restoreGState()
+
+        // Subtle hairline border so the badge also separates cleanly from white app icons.
+        let borderWidth = max(1, s * 0.008)
+        context.saveGState()
+        context.setStrokeColor(CGColor(gray: 0, alpha: 0.12))
+        context.setLineWidth(borderWidth)
+        context.strokeEllipse(in: badgeRect.insetBy(dx: borderWidth / 2, dy: borderWidth / 2))
+        context.restoreGState()
+
+        // Android robot head (same proportions as MenuBarIcon).
+        let u = radius / 10.6
+        let headCenter = CGPoint(x: center.x, y: center.y - 3.9 * u)
+        let headRadius = 7.2 * u
+        let topGreen = CGColor(red: 0x3D / 255.0, green: 0xDC / 255.0, blue: 0x84 / 255.0, alpha: 1)
+        let bottomGreen = CGColor(red: 0x28 / 255.0, green: 0xBA / 255.0, blue: 0x6A / 255.0, alpha: 1)
+
+        // Antennae leaning outwards from the top of the dome.
+        context.saveGState()
+        context.setStrokeColor(topGreen)
+        context.setLineWidth(1.65 * u)
+        context.setLineCap(.round)
+        for angleDeg: CGFloat in [122, 58] {
+            let angle = angleDeg * .pi / 180
+            context.move(to: CGPoint(x: headCenter.x + cos(angle) * (headRadius - 1.2 * u),
+                                     y: headCenter.y + sin(angle) * (headRadius - 1.2 * u)))
+            context.addLine(to: CGPoint(x: headCenter.x + cos(angle) * (headRadius + 3.2 * u),
+                                        y: headCenter.y + sin(angle) * (headRadius + 3.2 * u)))
+        }
+        context.strokePath()
+        context.restoreGState()
+
+        // Dome of the head with a subtle vertical Android-green gradient.
+        let dome = CGMutablePath()
+        dome.move(to: CGPoint(x: headCenter.x - headRadius, y: headCenter.y))
+        dome.addArc(center: headCenter, radius: headRadius, startAngle: .pi, endAngle: 0, clockwise: true)
+        dome.closeSubpath()
+
+        context.saveGState()
+        context.addPath(dome)
+        context.clip()
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        if let gradient = CGGradient(colorsSpace: colorSpace,
+                                     colors: [topGreen, bottomGreen] as CFArray,
+                                     locations: [0, 1]) {
+            context.drawLinearGradient(gradient,
+                                       start: CGPoint(x: headCenter.x, y: headCenter.y + headRadius),
+                                       end: CGPoint(x: headCenter.x, y: headCenter.y),
+                                       options: [])
+        } else {
+            context.setFillColor(topGreen)
+            context.fillPath()
+        }
+        context.restoreGState()
+
+        // White eyes.
+        let eyeRadius = 1.05 * u
+        context.saveGState()
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        for side: CGFloat in [-1, 1] {
+            let eyeCenter = CGPoint(x: headCenter.x + side * 3.1 * u, y: headCenter.y + 3.0 * u)
+            context.fillEllipse(in: CGRect(x: eyeCenter.x - eyeRadius, y: eyeCenter.y - eyeRadius,
+                                           width: eyeRadius * 2, height: eyeRadius * 2))
+        }
+        context.restoreGState()
     }
 
     // MARK: Signing
