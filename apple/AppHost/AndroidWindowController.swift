@@ -203,6 +203,7 @@ final class AndroidWindowController: NSWindowController, NSWindowDelegate {
 
     private func sessionEnded(_ error: Error?) {
         guard !isClosing else { return }
+        displayView.releasePressedKeys()
         keymapper.suspendForFocusLoss()
         orientationWatch?.cancel()
         gamepads.session = nil
@@ -224,6 +225,7 @@ final class AndroidWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        displayView.releasePressedKeys()
         keymapper.suspendForFocusLoss()
         gamepads.deactivate()
     }
@@ -238,6 +240,7 @@ final class AndroidWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        displayView.releasePressedKeys()
         keymapper.suspendForFocusLoss()
         gamepads.deactivate()
         isClosing = true
@@ -391,6 +394,7 @@ final class AndroidWindowController: NSWindowController, NSWindowDelegate {
         }
         keymapper.onStateChange = { [weak self] enabled, aimLocked in
             guard let self else { return }
+            if aimLocked { self.displayView.releasePressedKeys() }
             self.updateGameControlsButtons()
             if enabled && aimLocked {
                 self.keymapOverlay.showToast("FPS Controls On · Press Tab or Esc to release cursor")

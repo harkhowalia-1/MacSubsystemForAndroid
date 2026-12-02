@@ -26,6 +26,8 @@ final class AndroidDisplayView: NSView {
     private var trackingArea: NSTrackingArea?
     private var primaryDown = false
     private var buttons: UInt32 = 0
+    /// Physical macOS keyCodes currently held down as Android keycode events (guarantees balanced keyUp).
+    private var pressedKeycodes: [UInt16: Int32] = [:]
     private var resizeWork: DispatchWorkItem?
 
     override init(frame: NSRect) {
@@ -185,26 +187,46 @@ final class AndroidDisplayView: NSView {
 
     // MARK: Keyboard
 
+    func releasePressedKeys() {
+        let held = pressedKeycodes
+        pressedKeycodes.removeAll()
+        for (_, code) in held {
+            session?.injectKey(.up, keycode: code, metaState: 0)
+        }
+    }
+
     override func keyDown(with event: NSEvent) {
         if keymapper?.handleKeyDown(event, in: self) == true { return }
-        if let text = AndroidKeys.text(for: event) {
+        guard let routing = AndroidKeys.route(for: event) else { return }
+        switch routing {
+        case .keycode(let code):
+            pressedKeycodes[event.keyCode] = code
+            session?.injectKey(.down, keycode: code, repeat: event.isARepeat ? 1 : 0,
+                               metaState: AndroidKeys.metaState(event.modifierFlags))
+        case .text(let text):
             session?.injectText(text)
-            return
         }
-        guard let code = AndroidKeys.keycodes[Int(event.keyCode)] else { return }
-        session?.injectKey(.down, keycode: code, repeat: event.isARepeat ? 1 : 0,
-                           metaState: AndroidKeys.metaState(event.modifierFlags))
     }
 
     override func keyUp(with event: NSEvent) {
         if keymapper?.handleKeyUp(event) == true { return }
-        if AndroidKeys.text(for: event) != nil { return }
-        guard let code = AndroidKeys.keycodes[Int(event.keyCode)] else { return }
+        guard let code = pressedKeycodes.removeValue(forKey: event.keyCode) else { return }
         session?.injectKey(.up, keycode: code, metaState: AndroidKeys.metaState(event.modifierFlags))
     }
 
     override func flagsChanged(with event: NSEvent) {
         keymapper?.handleFlagsChanged(event)
+        if keymapper?.aimLocked != true, let mod = AndroidKeys.modifierKeys[Int(event.keyCode)] {
+            let meta = AndroidKeys.metaState(event.modifierFlags)
+            if event.modifierFlags.contains(mod.flag) {
+                if pressedKeycodes[event.keyCode] == nil {
+                    pressedKeycodes[event.keyCode] = mod.keycode
+                    session?.injectKey(.down, keycode: mod.keycode, repeat: 0, metaState: meta)
+                }
+            } else if let code = pressedKeycodes.removeValue(forKey: event.keyCode) {
+                session?.injectKey(.up, keycode: code, metaState: meta)
+            }
+        }
         super.flagsChanged(with: event)
     }
 
