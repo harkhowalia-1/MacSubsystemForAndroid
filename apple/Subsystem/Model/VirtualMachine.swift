@@ -288,6 +288,8 @@ final class VirtualMachine: @unchecked Sendable {
             "-device", "virtserialport,bus=virtio-serial0.0,chardev=vt_chardev,name=\(VTProtocolConstants.virtioPortName)",
             "-chardev", "socket,id=disp_chardev,path=\(Self.smbios(MASDisplayBridge.guestSocketURL.path)),server=off,reconnect-ms=500",
             "-device", "virtserialport,bus=virtio-serial0.0,chardev=disp_chardev,name=\(MASDisplayConstants.virtioPortName)",
+            "-chardev", "socket,id=cam_chardev,path=\(Self.smbios(CameraBridge.guestSocketURL.path)),server=off,reconnect-ms=500",
+            "-device", "virtserialport,bus=virtio-serial0.0,chardev=cam_chardev,name=\(CameraBridge.virtioPortName)",
             "-serial", "file:\(consoleURL.path)",
         ]
         if useIvshmem {

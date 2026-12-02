@@ -11,14 +11,17 @@ PRODUCT_PACKAGES += \
     vendor.mas.display@1.0-service \
     libmas_windowd_jni \
     mas_windowd \
-    init.mas.windowd.rc
+    init.mas.windowd.rc \
+    vendor.mas.camera-service
 
 PRODUCT_COPY_FILES += \
-    vendor/mas/codec2/ueventd.mas.rc:$(TARGET_COPY_OUT_VENDOR)/etc/ueventd.virtio.rc
+    vendor/mas/codec2/ueventd.mas.rc:$(TARGET_COPY_OUT_VENDOR)/etc/ueventd.virtio.rc \
+    frameworks/native/data/etc/android.hardware.camera.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.xml
 
 BOARD_VENDOR_SEPOLICY_DIRS += \
     vendor/mas/codec2/sepolicy/vendor \
-    vendor/mas/display/sepolicy/vendor
+    vendor/mas/display/sepolicy/vendor \
+    vendor/mas/camera/sepolicy/vendor
 
 SYSTEM_EXT_PUBLIC_SEPOLICY_DIRS += \
     vendor/mas/display/sepolicy/system_ext/public

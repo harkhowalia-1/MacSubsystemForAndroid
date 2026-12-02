@@ -1,0 +1,9 @@
+# Mac Android Subsystem - AIDL Camera Provider HAL backed by macOS AVFoundation.
+service vendor.mas.camera /vendor/bin/hw/vendor.mas.camera-service
+    interface aidl android.hardware.camera.provider.ICameraProvider/internal/0
+    class hal
+    user cameraserver
+    group audio camera input drmrpc
+    ioprio rt 4
+    capabilities SYS_NICE
+    task_profiles CameraServiceCapacity MaxPerformance

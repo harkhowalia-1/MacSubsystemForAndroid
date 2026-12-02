@@ -1,0 +1,60 @@
+/*
+ * Mac Android Subsystem - AIDL Camera Provider HAL (android.hardware.camera.provider V1)
+ * bridging macOS AVFoundation cameras over virtio-serial `com.mas.camera`.
+ *
+ * Licensed under the GNU General Public License v3 or later.
+ */
+
+cc_binary {
+    name: "vendor.mas.camera-service",
+    proprietary: true,
+    relative_install_path: "hw",
+    defaults: [
+        "android.hardware.graphics.common-ndk_shared",
+    ],
+    vintf_fragments: ["vendor.mas.camera.xml"],
+    init_rc: ["init.mas.camera.rc"],
+    srcs: [
+        "service.cpp",
+        "MasCameraClient.cpp",
+        "MasCameraProvider.cpp",
+        "MasCameraDevice.cpp",
+        "MasCameraSession.cpp",
+    ],
+    local_include_dirs: [
+        ".",
+        "include",
+    ],
+    shared_libs: [
+        "android.hardware.camera.common-V1-ndk",
+        "android.hardware.camera.device-V1-ndk",
+        "android.hardware.camera.provider-V1-ndk",
+        "android.hardware.graphics.mapper@2.0",
+        "android.hardware.graphics.mapper@3.0",
+        "android.hardware.graphics.mapper@4.0",
+        "android.hidl.allocator@1.0",
+        "android.hidl.memory@1.0",
+        "libbinder_ndk",
+        "libcamera_metadata",
+        "libcutils",
+        "libfmq",
+        "libgralloctypes",
+        "libhardware",
+        "libhidlbase",
+        "libjpeg",
+        "liblog",
+        "libsync",
+        "libui",
+        "libutils",
+        "libyuv",
+    ],
+    static_libs: [
+        "android.hardware.camera.common@1.0-helper",
+        "libaidlcommonsupport",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+    ],
+}

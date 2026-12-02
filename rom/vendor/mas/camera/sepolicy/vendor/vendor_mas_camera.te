@@ -1,0 +1,25 @@
+# Mac Android Subsystem - SELinux policy for vendor.mas.camera-service.
+
+type vendor_mas_camera, domain;
+type vendor_mas_camera_exec, exec_type, vendor_file_type, file_type;
+
+init_daemon_domain(vendor_mas_camera)
+hal_server_domain(vendor_mas_camera, hal_camera)
+hal_client_domain(vendor_mas_camera, hal_graphics_allocator)
+
+# Virtio-serial (/dev/virtio-ports/com.mas.camera -> /dev/vport*p*)
+allow vendor_mas_camera mas_vt_device:dir r_dir_perms;
+allow vendor_mas_camera mas_vt_device:lnk_file read;
+allow vendor_mas_camera mas_vt_device:chr_file rw_file_perms;
+
+# Gralloc / minigbm / virtio-gpu buffer mapping (lock / lockYCbCr / unlock)
+allow vendor_mas_camera dmabuf_heap_device:dir r_dir_perms;
+allow vendor_mas_camera dmabuf_system_heap_device:chr_file r_file_perms;
+get_prop(vendor_mas_camera, vendor_minigbm_prop)
+allow vendor_mas_camera gpu_device:dir r_dir_perms;
+allow vendor_mas_camera gpu_device:chr_file { rw_file_perms map };
+allow vendor_mas_camera sysfs:dir r_dir_perms;
+allow vendor_mas_camera sysfs:file r_file_perms;
+allow vendor_mas_camera sysfs:lnk_file read;
+allow vendor_mas_camera sysfs_gpu:dir r_dir_perms;
+allow vendor_mas_camera sysfs_gpu:file r_file_perms;

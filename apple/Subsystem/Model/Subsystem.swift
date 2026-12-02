@@ -254,12 +254,19 @@ final class Subsystem: ObservableObject {
         } catch {
             NSLog("MASDisplayBridge failed to start (windows will fall back to scrcpy): %@", error.localizedDescription)
         }
+        CameraBridge.shared.updateConfiguration(enabled: settings.camera, deviceID: settings.cameraDeviceID)
+        do {
+            try CameraBridge.shared.start()
+        } catch {
+            NSLog("CameraBridge failed to start: %@", error.localizedDescription)
+        }
 
         do {
             try vm.launch()
         } catch {
             VideoToolboxBridge.shared.stop()
             MASDisplayBridge.shared.stop()
+            CameraBridge.shared.stop()
             setState(.failed(error.localizedDescription))
             return
         }
@@ -461,6 +468,7 @@ final class Subsystem: ObservableObject {
         MASDisplayBridge.shared.stop()
         MASDisplayBridge.shared.sharedMemoryPool?.close(unlinkFile: true)
         MASDisplayBridge.shared.sharedMemoryPool = nil
+        CameraBridge.shared.stop()
         stopTimers()
         if stopRequested || state == .stopping {
             setState(image == nil ? .notInstalled : .off)

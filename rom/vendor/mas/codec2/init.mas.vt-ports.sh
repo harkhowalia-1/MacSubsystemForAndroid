@@ -20,6 +20,9 @@ for sys_port in /sys/class/virtio-ports/vport*p*; do
         elif [ "${port_name}" = "com.mas.display" ]; then
             chown system:system "${dev_node}"
             chmod 0660 "${dev_node}"
+        elif [ "${port_name}" = "com.mas.camera" ]; then
+            chown cameraserver:camera "${dev_node}"
+            chmod 0660 "${dev_node}"
         fi
         rm -f "/dev/virtio-ports/${port_name}"
         ln -s "${dev_node}" "/dev/virtio-ports/${port_name}"

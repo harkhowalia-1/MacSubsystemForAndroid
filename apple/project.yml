@@ -69,6 +69,7 @@ targets:
         LSUIElement: true
         NSHumanReadableCopyright: Free software under the GNU GPL v3.
         NSMicrophoneUsageDescription: Android apps you allow can use the microphone (turn it on in Settings › System).
+        NSCameraUsageDescription: Android apps you allow can use the camera (turn it on in Settings › System).
         MSADisplayName: $(APP_NAME)
         MSAShortName: $(APP_SHORT_NAME)
         MSALegacySupportFolders: $(LEGACY_SUPPORT_FOLDERS)
@@ -117,6 +118,8 @@ targets:
       properties:
         # QEMU's libraries are signed separately from the app.
         com.apple.security.cs.disable-library-validation: true
+        # Allow AVFoundation to capture Mac cameras when enabled in Settings.
+        com.apple.security.device.camera: true
     postBuildScripts:
       - name: Embed window host, QEMU and Android payload
         basedOnDependencyAnalysis: false

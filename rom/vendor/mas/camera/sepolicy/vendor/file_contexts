@@ -1,0 +1,2 @@
+# Mac Android Subsystem - SELinux context for the Mac camera provider HAL.
+/vendor/bin/hw/vendor\.mas\.camera-service    u:object_r:vendor_mas_camera_exec:s0

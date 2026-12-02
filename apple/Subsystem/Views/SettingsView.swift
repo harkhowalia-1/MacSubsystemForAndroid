@@ -3,6 +3,7 @@
 // Licensed under the GNU General Public License v3 or later.
 
 import AppKit
+import AVFoundation
 import GameController
 import SwiftUI
 import UniformTypeIdentifiers
@@ -92,6 +93,7 @@ struct SettingsRootView: View {
 struct SystemSettingsView: View {
     @EnvironmentObject private var subsystem: Subsystem
     @EnvironmentObject private var settings: SubsystemSettings
+    @ObservedObject private var cameraCatalog = CameraDeviceCatalog.shared
 
     var body: some View {
         Form {
@@ -142,6 +144,48 @@ struct SystemSettingsView: View {
             Section {
                 Toggle("Show Android notifications on the Mac", isOn: $settings.notifications)
                 Toggle("Let Android apps use the microphone", isOn: $settings.microphone)
+                Toggle("Let Android apps use the camera", isOn: $settings.camera)
+                    .onChange(of: settings.camera) { _, enabled in
+                        if enabled {
+                            cameraCatalog.requestAccessIfNeeded { _ in
+                                CameraBridge.shared.updateConfiguration(enabled: settings.camera,
+                                                                        deviceID: settings.cameraDeviceID)
+                            }
+                        } else {
+                            CameraBridge.shared.updateConfiguration(enabled: false,
+                                                                    deviceID: settings.cameraDeviceID)
+                        }
+                    }
+                if settings.camera {
+                    Picker("Camera", selection: $settings.cameraDeviceID) {
+                        Text("Automatic").tag("")
+                        ForEach(cameraCatalog.devices) { device in
+                            Text(device.isExternal ? "\(device.name) (External)" : device.name)
+                                .tag(device.id)
+                        }
+                    }
+                    .onAppear { cameraCatalog.refresh() }
+                    .onChange(of: settings.cameraDeviceID) { _, newID in
+                        CameraBridge.shared.updateConfiguration(enabled: settings.camera, deviceID: newID)
+                    }
+                    if cameraCatalog.authorizationStatus == .denied || cameraCatalog.authorizationStatus == .restricted {
+                        HStack {
+                            Text("Camera permission is blocked in macOS Privacy & Security.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Open Camera Settings…") {
+                                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            }
+                        }
+                    } else if cameraCatalog.devices.isEmpty {
+                        Text("No Mac cameras detected. Connect a USB camera or check camera permissions.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             } header: {
                 Text("Integration")
             }

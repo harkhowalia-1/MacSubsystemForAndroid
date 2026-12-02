@@ -50,6 +50,10 @@ final class SubsystemSettings: ObservableObject {
     /// Use QEMU virtio-gpu-gl Venus (Apple Silicon Metal 3D GPU acceleration) when bundled QEMU supports it.
     @Published var hardwareGPU: Bool { didSet { defaults.set(hardwareGPU, forKey: "hardwareGPU") } }
     @Published var microphone: Bool { didSet { defaults.set(microphone, forKey: "microphone") } }
+    /// Allow Android apps to capture frames from a Mac camera via CameraBridge.
+    @Published var camera: Bool { didSet { defaults.set(camera, forKey: "camera") } }
+    /// Selected AVCaptureDevice.uniqueID (`""` = Automatic / system default camera).
+    @Published var cameraDeviceID: String { didSet { defaults.set(cameraDeviceID, forKey: "cameraDeviceID") } }
     @Published var showSoftKeyboard: Bool { didSet { defaults.set(showSoftKeyboard, forKey: "showSoftKeyboard") } }
     @Published var displayDensity: Double { didSet { defaults.set(displayDensity, forKey: "displayDensity") } }
     /// Preferred scrcpy streaming codec: `"auto"` (HEVC when `c2.mas.hevc.encoder` is available, else H.264), `"h264"`, or `"h265"`.
@@ -83,6 +87,8 @@ final class SubsystemSettings: ObservableObject {
         showAndroidScreen = defaults.bool(forKey: "showAndroidScreen")
         hardwareGPU = defaults.object(forKey: "hardwareGPU") as? Bool ?? true
         microphone = defaults.bool(forKey: "microphone")
+        camera = defaults.bool(forKey: "camera")
+        cameraDeviceID = defaults.string(forKey: "cameraDeviceID") ?? ""
         showSoftKeyboard = defaults.bool(forKey: "showSoftKeyboard")
         displayDensity = defaults.object(forKey: "displayDensity") as? Double ?? 1.0
         scrcpyVideoCodec = defaults.string(forKey: "scrcpyVideoCodec") ?? "auto"

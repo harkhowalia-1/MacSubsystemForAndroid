@@ -74,6 +74,11 @@ mkdir -p "${MAS_DISPLAY_DST}/transport/include"
 rsync -a --delete --exclude 'transport/include/' "${REPO_ROOT}/rom/vendor/mas/display/" "${MAS_DISPLAY_DST}/"
 cp -f "${REPO_ROOT}/core/protocol/mas_display_protocol.h" "${MAS_DISPLAY_DST}/transport/include/mas_display_protocol.h"
 
+MAS_CAMERA_DST="${WORKDIR}/android/vendor/mas/camera"
+mkdir -p "${MAS_CAMERA_DST}/include"
+rsync -a --delete --exclude 'include/' "${REPO_ROOT}/rom/vendor/mas/camera/" "${MAS_CAMERA_DST}/"
+cp -f "${REPO_ROOT}/core/protocol/mas_camera_protocol.h" "${MAS_CAMERA_DST}/include/mas_camera_protocol.h"
+
 # LineageOS envsetup.sh / breakfast reference optional unset vars, so relax -u here.
 # Run breakfast first so roomservice fetches device/*/${TARGET} on a clean sync.
 set +u

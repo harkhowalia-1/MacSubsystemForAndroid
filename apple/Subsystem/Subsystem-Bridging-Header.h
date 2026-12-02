@@ -7,5 +7,6 @@
 
 #include "vt_protocol.h"
 #include "mas_display_protocol.h"
+#include "mas_camera_protocol.h"
 
 #endif /* SUBSYSTEM_BRIDGING_HEADER_H */
