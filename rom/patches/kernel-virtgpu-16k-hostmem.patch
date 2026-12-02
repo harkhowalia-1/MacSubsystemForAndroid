@@ -1,0 +1,23 @@
+--- a/drivers/gpu/drm/virtio/virtgpu_vram.c
++++ b/drivers/gpu/drm/virtio/virtgpu_vram.c
+@@ -153,8 +153,9 @@ static int virtio_gpu_vram_map(struct virtio_gpu_object *bo)
+ 		return -EINVAL;
+ 
+ 	spin_lock(&vgdev->host_visible_lock);
+-	ret = drm_mm_insert_node(&vgdev->host_visible_mm, &vram->vram_node,
+-				 bo->base.base.size);
++	ret = drm_mm_insert_node_generic(&vgdev->host_visible_mm, &vram->vram_node,
++					 bo->base.base.size, max_t(u64, PAGE_SIZE, SZ_16K),
++					 0, DRM_MM_INSERT_BEST);
+ 	spin_unlock(&vgdev->host_visible_lock);
+ 
+ 	if (ret)
+@@ -200,7 +201,7 @@ int virtio_gpu_vram_create(struct virtio_gpu_device *vgdev,
+ 	obj = &vram->base.base.base;
+ 	obj->funcs = &virtio_gpu_vram_funcs;
+ 
+-	params->size = PAGE_ALIGN(params->size);
++	params->size = ALIGN(params->size, max_t(size_t, PAGE_SIZE, SZ_16K));
+ 	drm_gem_private_object_init(vgdev->ddev, obj, params->size);
+ 
+ 	/* Create fake offset */

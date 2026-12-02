@@ -598,6 +598,13 @@ struct AdvancedSettingsView: View {
                 Text("For troubleshooting: shows Android's home screen in a separate window. Takes effect when Android restarts.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                Toggle("Hardware 3D graphics (Metal via Venus)", isOn: $settings.hardwareGPU)
+                    .disabled(!VirtualMachine.hasHardwareGPU)
+                Text(VirtualMachine.hasHardwareGPU
+                     ? "Uses Apple Silicon Metal via virtio-gpu Venus for hardware-accelerated Vulkan and OpenGL ES in Android. Turn off to fall back to CPU SwiftShader rendering. Takes effect when Android restarts."
+                     : "Unavailable in this QEMU build (requires bundled virtio-gpu-gl QEMU).")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
             } header: {
                 Text("Developer")
             }

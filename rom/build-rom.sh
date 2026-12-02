@@ -98,6 +98,18 @@ if [ -f "${VIRTIO_BOARD_MK}" ] && ! grep -q "vendor/mas/codec2/mas_dax.config" "
     printf '\n# Mac Android Subsystem Device DAX (/dev/dax*) zero-copy NVDIMM mmap\nTARGET_KERNEL_CONFIG_EXT += vendor/mas/codec2/mas_dax.config\n' >> "${VIRTIO_BOARD_MK}"
 fi
 
+# Apply Apple Silicon 16 KiB HVF hostmem alignment patch for virtio-gpu Venus blobs.
+if [ -f "${WORKDIR}/android/kernel/virt/virtio/drivers/gpu/drm/virtio/virtgpu_vram.c" ] && \
+   ! grep -q "SZ_16K" "${WORKDIR}/android/kernel/virt/virtio/drivers/gpu/drm/virtio/virtgpu_vram.c"; then
+    patch -d "${WORKDIR}/android/kernel/virt/virtio" -p1 < "${REPO_ROOT}/rom/patches/kernel-virtgpu-16k-hostmem.patch"
+fi
+
+# Apply minigbm-upstream NV12/P010 emulation fallback for non-GBM ANGLE Metal virgl hosts.
+if [ -f "${WORKDIR}/android/external/minigbm-upstream/virtgpu_virgl.c" ] && \
+   ! grep -q "use_flags & ~BO_USE_SCANOUT" "${WORKDIR}/android/external/minigbm-upstream/virtgpu_virgl.c"; then
+    patch -d "${WORKDIR}/android/external/minigbm-upstream" -p1 < "${REPO_ROOT}/rom/patches/minigbm-virgl-nv12-emulation.patch"
+fi
+
 # Re-run lunch/breakfast so Soong/Kati picks up the newly added vendor/mas/codec2/mas_vt.mk.
 set +u
 breakfast "${TARGET}" "${VARIANT}"

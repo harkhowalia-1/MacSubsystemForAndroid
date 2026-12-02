@@ -78,12 +78,14 @@ final class Subsystem: ObservableObject {
         var cpuCount: Int
         var microphone: Bool
         var showAndroidScreen: Bool
+        var hardwareGPU: Bool
 
         @MainActor init(_ settings: SubsystemSettings) {
             memoryMB = settings.memoryMB
             cpuCount = settings.cpuCount
             microphone = settings.microphone
             showAndroidScreen = settings.showAndroidScreen
+            hardwareGPU = settings.hardwareGPU
         }
     }
 
@@ -101,6 +103,7 @@ final class Subsystem: ObservableObject {
         if now.cpuCount != launched.cpuCount { changes.append("processor cores") }
         if now.microphone != launched.microphone { changes.append("microphone") }
         if now.showAndroidScreen != launched.showAndroidScreen { changes.append("Android screen window") }
+        if now.hardwareGPU != launched.hardwareGPU { changes.append("hardware 3D graphics") }
         return changes
     }
 
@@ -211,7 +214,8 @@ final class Subsystem: ObservableObject {
                 cpuCount: settings.cpuCount,
                 adbPort: AppConfig.adbPort,
                 showDisplay: settings.showAndroidScreen || displayForApproval,
-                microphone: settings.microphone)
+                microphone: settings.microphone,
+                hardwareGPU: settings.hardwareGPU)
         } catch {
             setState(.failed(error.localizedDescription))
             return

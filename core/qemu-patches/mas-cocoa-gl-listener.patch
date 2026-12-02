@@ -1,0 +1,33 @@
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -91,6 +91,9 @@
+ @class QemuCocoaPasteboardTypeOwner;
+ 
+ static const DisplayChangeListenerOps dcl_ops;
++#ifdef CONFIG_OPENGL
++static const DisplayChangeListenerOps dcl_gl_ops;
++#endif
+ static DisplayChangeListener dcl;
+ static DisplaySurface *surface;
+ 
+@@ -451,7 +454,11 @@
+ 
+     qemu_console_unregister_listener(&dcl);
+     qkbd_state_switch_console(kbd, con);
++#ifdef CONFIG_OPENGL
++    qemu_console_register_listener(con, &dcl, display_opengl ? &dcl_gl_ops : &dcl_ops);
++#else
+     qemu_console_register_listener(con, &dcl, &dcl_ops);
++#endif
+     [self notifyMouseModeChange];
+     [self updateUIInfo];
+ }
+@@ -2596,7 +2603,7 @@
+     addRemovableDevicesMenuItems();
+ 
+     qemu_console_register_listener(qemu_console_lookup_default(),
+-                                   &dcl, &dcl_ops);
++                                   &dcl, dcl.ops);
+     kbd = qkbd_state_init(dcl.con);
+     qemu_add_mouse_mode_change_notifier(&mouse_mode_change_notifier);
+     [cocoaView notifyMouseModeChange];

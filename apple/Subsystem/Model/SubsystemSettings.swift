@@ -47,6 +47,8 @@ final class SubsystemSettings: ObservableObject {
     @Published var cpuCount: Int { didSet { defaults.set(cpuCount, forKey: "cpuCount") } }
     @Published var developerMode: Bool { didSet { defaults.set(developerMode, forKey: "developerMode") } }
     @Published var showAndroidScreen: Bool { didSet { defaults.set(showAndroidScreen, forKey: "showAndroidScreen") } }
+    /// Use QEMU virtio-gpu-gl Venus (Apple Silicon Metal 3D GPU acceleration) when bundled QEMU supports it.
+    @Published var hardwareGPU: Bool { didSet { defaults.set(hardwareGPU, forKey: "hardwareGPU") } }
     @Published var microphone: Bool { didSet { defaults.set(microphone, forKey: "microphone") } }
     @Published var showSoftKeyboard: Bool { didSet { defaults.set(showSoftKeyboard, forKey: "showSoftKeyboard") } }
     @Published var displayDensity: Double { didSet { defaults.set(displayDensity, forKey: "displayDensity") } }
@@ -79,6 +81,7 @@ final class SubsystemSettings: ObservableObject {
         cpuCount = defaults.object(forKey: "cpuCount") as? Int ?? VirtualMachine.defaultCPUCount
         developerMode = defaults.bool(forKey: "developerMode")
         showAndroidScreen = defaults.bool(forKey: "showAndroidScreen")
+        hardwareGPU = defaults.object(forKey: "hardwareGPU") as? Bool ?? true
         microphone = defaults.bool(forKey: "microphone")
         showSoftKeyboard = defaults.bool(forKey: "showSoftKeyboard")
         displayDensity = defaults.object(forKey: "displayDensity") as? Double ?? 1.0
