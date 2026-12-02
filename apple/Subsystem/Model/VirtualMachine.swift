@@ -78,6 +78,35 @@ final class VirtualMachine: @unchecked Sendable {
         return output.split(separator: "\n").contains { $0.trimmingCharacters(in: .whitespaces) == "sdl" }
     }()
 
+    /// True when this QEMU binary includes `ivshmem-plain` for zero-copy Stage 5
+    /// shared-memory frame transfers (gracefully skipped when absent, e.g., stock macOS QEMU).
+    static let hasIvshmemPlain: Bool = {
+        deviceHelpOutput.contains("\"ivshmem-plain\"")
+    }()
+
+    /// True when this QEMU binary includes `nvdimm` (present in stock Homebrew QEMU),
+    /// allowing zero-copy 256 MiB host-guest shared memory via `/dev/block/pmem0` (`OF_PMEM`).
+    static let hasNvdimm: Bool = {
+        deviceHelpOutput.contains("\"nvdimm\"")
+    }()
+
+    /// True when either `ivshmem-plain` or `nvdimm` shared-memory transport is available.
+    static var hasSharedMemory: Bool { hasIvshmemPlain || hasNvdimm }
+
+    private static let deviceHelpOutput: String = {
+        guard let qemu = qemuSystem else { return "" }
+        let process = Process()
+        process.executableURL = qemu
+        process.arguments = ["-device", "help"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = Pipe()
+        guard (try? process.run()) != nil else { return "" }
+        let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        process.waitUntilExit()
+        return output
+    }()
+
     private static func helper(_ name: String) -> URL? {
         let candidates = [
             Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/\(name)"),
@@ -148,16 +177,27 @@ final class VirtualMachine: @unchecked Sendable {
     static func arguments(for c: Configuration, firmware: URL) -> [String] {
         // QEMU's Core Audio backend can't record (max_voices_in = 0); SDL can, and plays too.
         let recording = c.microphone && hasSDLAudio
+        let shmFileExists = FileManager.default.fileExists(atPath: VTSharedMemoryPool.fileURL.path)
+        let dispShmExists = FileManager.default.fileExists(atPath: MASDisplayShmPool.fileURL.path)
+        let useIvshmem = hasIvshmemPlain && shmFileExists
+        let useNvdimm = !useIvshmem && hasNvdimm && (shmFileExists || dispShmExists)
+        // LineageOS 24's arm64 kernel enables CONFIG_OF_PMEM (Device Tree) rather than
+        // CONFIG_ACPI_NFIT, so booting QEMU virt with `nvdimm=on,acpi=off` exposes the
+        // VideoToolbox and Display shared memory pools as `/dev/block/pmem0` / `pmem1`.
+        let machineArg = useNvdimm ? "virt,nvdimm=on,acpi=off" : "virt"
+        let memoryArg = useNvdimm
+            ? "\(c.memoryMB)M,slots=3,maxmem=\(c.memoryMB + 768)M"
+            : "\(c.memoryMB)"
         var args: [String] = [
             "-name", AppConfig.displayName,
-            "-machine", "virt",
+            "-machine", machineArg,
             // What Android reports as the manufacturer and model (instead of "QEMU Virtual Machine").
             "-smbios", "type=1,manufacturer=\(Self.smbios(AppConfig.displayName)),product=\(Self.smbios(AppConfig.deviceName)),family=\(Self.smbios(AppConfig.shortName)),version=\(Self.smbios(AppConfig.version))",
             "-smbios", "type=2,manufacturer=\(Self.smbios(AppConfig.displayName)),product=\(Self.smbios(AppConfig.deviceName))",
             "-accel", "hvf",
             "-cpu", "host",
             "-smp", "\(c.cpuCount)",
-            "-m", "\(c.memoryMB)",
+            "-m", memoryArg,
             "-nodefaults",
             "-L", firmware.deletingLastPathComponent().path,
             "-pidfile", pidURL.path,
@@ -178,8 +218,34 @@ final class VirtualMachine: @unchecked Sendable {
             // Lets the performance modes hand unused memory back to macOS while Android runs.
             "-device", "virtio-balloon-pci,deflate-on-oom=on",
             "-qmp", "unix:\(QMPClient.socketURL.path),server=on,wait=off",
-            "-device", "virtio-serial",
+            // Virtio-serial channels for VideoToolbox MediaCodec and raw SHM display streaming.
+            "-device", "virtio-serial-pci,id=virtio-serial0",
+            "-chardev", "socket,id=vt_chardev,path=\(Self.smbios(VideoToolboxBridge.socketURL.path)),server=off,reconnect-ms=500",
+            "-device", "virtserialport,bus=virtio-serial0.0,chardev=vt_chardev,name=\(VTProtocolConstants.virtioPortName)",
+            "-chardev", "socket,id=disp_chardev,path=\(Self.smbios(MASDisplayBridge.guestSocketURL.path)),server=off,reconnect-ms=500",
+            "-device", "virtserialport,bus=virtio-serial0.0,chardev=disp_chardev,name=\(MASDisplayConstants.virtioPortName)",
             "-serial", "file:\(consoleURL.path)",
+        ]
+        if useIvshmem {
+            args += [
+                "-object", "memory-backend-file,id=vt_shm,share=on,mem-path=\(Self.smbios(VTSharedMemoryPool.fileURL.path)),size=\(VTSharedMemoryPool.defaultRegionSize)",
+                "-device", "ivshmem-plain,memdev=vt_shm",
+            ]
+        } else if useNvdimm {
+            if shmFileExists {
+                args += [
+                    "-object", "memory-backend-file,id=vt_shm,share=on,mem-path=\(Self.smbios(VTSharedMemoryPool.fileURL.path)),size=\(VTSharedMemoryPool.defaultRegionSize)",
+                    "-device", "nvdimm,id=nvdimm0,memdev=vt_shm",
+                ]
+            }
+            if dispShmExists {
+                args += [
+                    "-object", "memory-backend-file,id=disp_shm,share=on,mem-path=\(Self.smbios(MASDisplayShmPool.fileURL.path)),size=\(MASDisplayConstants.shmRegionSize)",
+                    "-device", "nvdimm,id=nvdimm1,memdev=disp_shm",
+                ]
+            }
+        }
+        args += [
             "-audiodev", recording ? "sdl,id=audio0" : "coreaudio,id=audio0",
             "-device", "intel-hda",
             "-device", recording ? "hda-duplex,audiodev=audio0" : "hda-output,audiodev=audio0",

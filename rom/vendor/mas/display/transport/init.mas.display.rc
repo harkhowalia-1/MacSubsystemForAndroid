@@ -1,0 +1,6 @@
+service vendor.mas.display-1-0 /vendor/bin/hw/vendor.mas.display@1.0-service
+    class hal
+    user system
+    group system
+    ioprio rt 4
+    task_profiles ProcessCapacityHigh

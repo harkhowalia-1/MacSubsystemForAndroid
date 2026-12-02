@@ -1,0 +1,7 @@
+<manifest version="1.0" type="device">
+    <hal format="aidl">
+        <name>vendor.mas.display</name>
+        <version>1</version>
+        <fqname>IMasDisplayTransport/default</fqname>
+    </hal>
+</manifest>

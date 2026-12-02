@@ -128,6 +128,7 @@ final class Subsystem: ObservableObject {
         }
         PerformanceManager.shared.onChange = { level in
             Subsystem.shared.performanceLevel = level
+            VideoToolboxBridge.shared.applyPerformanceLevel(level)
             Subsystem.shared.publishStatus()
         }
     }
@@ -224,9 +225,37 @@ final class Subsystem: ObservableObject {
                 Subsystem.shared.vmExited(vm, code: code)
             }
         }
+        if VirtualMachine.hasSharedMemory, VideoToolboxBridge.shared.sharedMemoryPool == nil {
+            do {
+                VideoToolboxBridge.shared.sharedMemoryPool = try VTSharedMemoryPool()
+            } catch {
+                NSLog("VTSharedMemoryPool unavailable (falling back to virtio-serial inline frames): %@", error.localizedDescription)
+            }
+        }
+        if VirtualMachine.hasNvdimm, MASDisplayBridge.shared.sharedMemoryPool == nil {
+            do {
+                MASDisplayBridge.shared.sharedMemoryPool = try MASDisplayShmPool(url: MASDisplayShmPool.fileURL)
+            } catch {
+                NSLog("MASDisplayShmPool unavailable (display will fall back to inline/scrcpy): %@", error.localizedDescription)
+            }
+        }
+
+        do {
+            try VideoToolboxBridge.shared.start()
+        } catch {
+            NSLog("VideoToolboxBridge failed to start (guest will fall back to software codecs): %@", error.localizedDescription)
+        }
+        do {
+            try MASDisplayBridge.shared.start()
+        } catch {
+            NSLog("MASDisplayBridge failed to start (windows will fall back to scrcpy): %@", error.localizedDescription)
+        }
+
         do {
             try vm.launch()
         } catch {
+            VideoToolboxBridge.shared.stop()
+            MASDisplayBridge.shared.stop()
             setState(.failed(error.localizedDescription))
             return
         }
@@ -422,6 +451,12 @@ final class Subsystem: ObservableObject {
         launchedWith = nil
         adb?.close()
         adb = nil
+        VideoToolboxBridge.shared.stop()
+        VideoToolboxBridge.shared.sharedMemoryPool?.close(unlinkFile: true)
+        VideoToolboxBridge.shared.sharedMemoryPool = nil
+        MASDisplayBridge.shared.stop()
+        MASDisplayBridge.shared.sharedMemoryPool?.close(unlinkFile: true)
+        MASDisplayBridge.shared.sharedMemoryPool = nil
         stopTimers()
         if stopRequested || state == .stopping {
             setState(image == nil ? .notInstalled : .off)
