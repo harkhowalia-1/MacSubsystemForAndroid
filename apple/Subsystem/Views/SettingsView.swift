@@ -142,6 +142,10 @@ struct SystemSettingsView: View {
             Section {
                 Toggle("Show Android notifications on the Mac", isOn: $settings.notifications)
                 Toggle("Let Android apps use the microphone", isOn: $settings.microphone)
+                Toggle("Show Android badge on app icons", isOn: $settings.badgeAppIcons)
+                    .onChange(of: settings.badgeAppIcons) { _, _ in
+                        subsystem.refreshLaunchers()
+                    }
             } header: {
                 Text("Integration")
             }
