@@ -79,6 +79,10 @@ final class AppHostDelegate: NSObject, NSApplicationDelegate {
         let rotate = viewMenu.addItem(withTitle: "Rotate Window", action: #selector(AndroidWindowController.rotateWindow(_:)), keyEquivalent: "r")
         rotate.keyEquivalentModifierMask = [.command, .option]
         viewMenu.addItem(.separator())
+        viewMenu.addItem(withTitle: "Game Controls (FPS Mode)", action: #selector(AndroidWindowController.toggleGameControls(_:)), keyEquivalent: "g")
+        let editControls = viewMenu.addItem(withTitle: "Edit Game Controls…", action: #selector(AndroidWindowController.editGameControls(_:)), keyEquivalent: "g")
+        editControls.keyEquivalentModifierMask = [.command, .shift]
+        viewMenu.addItem(.separator())
         let fullScreen = viewMenu.addItem(withTitle: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
         fullScreen.keyEquivalentModifierMask = [.command, .control]
         viewItem.submenu = viewMenu
