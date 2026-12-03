@@ -1,0 +1,9 @@
+# Mac Android Subsystem - VideoToolbox Hardware Codec2 HAL AIDL service.
+
+service vendor.mas.media.c2-1-0 /vendor/bin/hw/vendor.mas.media.c2@1.0-service
+    class hal
+    user mediacodec
+    group camera drmrpc mediadrm system
+    ioprio rt 4
+    task_profiles ProcessCapacityHigh
+    seclabel u:r:vendor_mas_media_c2:s0

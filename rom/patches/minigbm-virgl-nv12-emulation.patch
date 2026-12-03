@@ -1,0 +1,25 @@
+--- a/virtgpu_virgl.c
++++ b/virtgpu_virgl.c
+@@ -475,8 +475,11 @@ static void virgl_add_combination(struct driver *drv, uint32_t drm_format,
+ 				  struct format_metadata *metadata, uint64_t use_flags)
+ {
+ 	if (params[param_3d].value) {
+ 		if ((use_flags & BO_USE_SCANOUT) &&
+-		    !virgl_supports_combination_natively(drv, drm_format, BO_USE_SCANOUT)) {
++		    (!virgl_supports_combination_natively(drv, drm_format, BO_USE_SCANOUT) ||
++		     (!virgl_supports_combination_natively(drv, drm_format, use_flags) &&
++		      virgl_supports_combination_through_emulation(drv, drm_format,
++								   use_flags & ~BO_USE_SCANOUT)))) {
+ 			drv_logi("Strip scanout on format: %d\n", drm_format);
+ 			use_flags &= ~BO_USE_SCANOUT;
+ 		}
+@@ -1373,7 +1376,8 @@ static void virgl_3d_resolve_format_and_use_flags(struct driver *drv, uint32_t f
+ 		/* These are the scanout capable formats to the guest. Strip scanout use_flag if the
+ 		 * host does not natively support scanout on the requested format. */
+ 		if ((*out_use_flags & BO_USE_SCANOUT) &&
+-		    !virgl_supports_combination_natively(drv, *out_format, BO_USE_SCANOUT))
++		    (!virgl_supports_combination_natively(drv, *out_format, BO_USE_SCANOUT) ||
++		     !virgl_supports_combination_natively(drv, *out_format, *out_use_flags)))
+ 			*out_use_flags &= ~BO_USE_SCANOUT;
+ 		break;
+ 	case DRM_FORMAT_YVU420_ANDROID:

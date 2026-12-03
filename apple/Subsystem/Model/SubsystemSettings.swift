@@ -47,9 +47,19 @@ final class SubsystemSettings: ObservableObject {
     @Published var cpuCount: Int { didSet { defaults.set(cpuCount, forKey: "cpuCount") } }
     @Published var developerMode: Bool { didSet { defaults.set(developerMode, forKey: "developerMode") } }
     @Published var showAndroidScreen: Bool { didSet { defaults.set(showAndroidScreen, forKey: "showAndroidScreen") } }
+    /// Use QEMU virtio-gpu-gl Venus (Apple Silicon Metal 3D GPU acceleration) when bundled QEMU supports it.
+    @Published var hardwareGPU: Bool { didSet { defaults.set(hardwareGPU, forKey: "hardwareGPU") } }
     @Published var microphone: Bool { didSet { defaults.set(microphone, forKey: "microphone") } }
+    /// Allow Android apps to capture frames from a Mac camera via CameraBridge.
+    @Published var camera: Bool { didSet { defaults.set(camera, forKey: "camera") } }
+    /// Selected AVCaptureDevice.uniqueID (`""` = Automatic / system default camera).
+    @Published var cameraDeviceID: String { didSet { defaults.set(cameraDeviceID, forKey: "cameraDeviceID") } }
     @Published var showSoftKeyboard: Bool { didSet { defaults.set(showSoftKeyboard, forKey: "showSoftKeyboard") } }
     @Published var displayDensity: Double { didSet { defaults.set(displayDensity, forKey: "displayDensity") } }
+    /// Preferred scrcpy streaming codec: `"auto"` (HEVC when `c2.mas.hevc.encoder` is available, else H.264), `"h264"`, or `"h265"`.
+    @Published var scrcpyVideoCodec: String { didSet { defaults.set(scrcpyVideoCodec, forKey: "scrcpyVideoCodec") } }
+    /// Preferred app window display transport: `"auto"` (raw SHM when `mas-windowd` is available, else scrcpy), `"shm"`, or `"scrcpy"`.
+    @Published var displayTransport: String { didSet { defaults.set(displayTransport, forKey: "displayTransport") } }
     @Published var notifications: Bool { didSet { defaults.set(notifications, forKey: "notifications") } }
     @Published var performanceMode: PerformanceMode {
         didSet { defaults.set(performanceMode.rawValue, forKey: "performanceMode") }
@@ -75,9 +85,14 @@ final class SubsystemSettings: ObservableObject {
         cpuCount = defaults.object(forKey: "cpuCount") as? Int ?? VirtualMachine.defaultCPUCount
         developerMode = defaults.bool(forKey: "developerMode")
         showAndroidScreen = defaults.bool(forKey: "showAndroidScreen")
+        hardwareGPU = defaults.object(forKey: "hardwareGPU") as? Bool ?? true
         microphone = defaults.bool(forKey: "microphone")
+        camera = defaults.bool(forKey: "camera")
+        cameraDeviceID = defaults.string(forKey: "cameraDeviceID") ?? ""
         showSoftKeyboard = defaults.bool(forKey: "showSoftKeyboard")
         displayDensity = defaults.object(forKey: "displayDensity") as? Double ?? 1.0
+        scrcpyVideoCodec = defaults.string(forKey: "scrcpyVideoCodec") ?? "auto"
+        displayTransport = defaults.string(forKey: "displayTransport") ?? "auto"
         notifications = defaults.object(forKey: "notifications") as? Bool ?? true
         performanceMode = PerformanceMode(saved: defaults.string(forKey: "performanceMode") ?? "") ?? .smart
         controllers = defaults.object(forKey: "controllers") as? Bool ?? true

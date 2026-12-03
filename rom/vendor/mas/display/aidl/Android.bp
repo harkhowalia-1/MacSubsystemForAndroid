@@ -1,0 +1,29 @@
+// Mac Android Subsystem - Stable VINTF AIDL interface bridging Android's
+// system_ext `mas-windowd` daemon and the vendor SHM/virtio-serial transport HAL.
+
+aidl_interface {
+    name: "vendor.mas.display",
+    vendor_available: true,
+    srcs: ["vendor/mas/display/*.aidl"],
+    stability: "vintf",
+    frozen: true,
+    backend: {
+        java: {
+            enabled: true,
+            platform_apis: true,
+        },
+        ndk: {
+            enabled: true,
+        },
+        cpp: {
+            enabled: false,
+        },
+    },
+    versions_with_info: [
+        {
+            version: "1",
+            imports: [],
+        },
+    ],
+
+}

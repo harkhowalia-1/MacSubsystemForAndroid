@@ -1,0 +1,37 @@
+// Mac Android Subsystem - Soong build rules for `mas-windowd` (system_ext
+// persistent Android virtual display, input, clipboard & UHID daemon).
+
+cc_library_shared {
+    name: "libmas_windowd_jni",
+    system_ext_specific: true,
+    srcs: ["jni/mas_windowd_jni.cpp"],
+    header_libs: [
+        "jni_headers",
+    ],
+    shared_libs: [
+        "liblog",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}
+
+java_library {
+    name: "mas_windowd",
+    system_ext_specific: true,
+    installable: true,
+    platform_apis: true,
+    srcs: ["src/**/*.java"],
+    static_libs: [
+        "vendor.mas.display-V1-java",
+    ],
+}
+
+prebuilt_etc {
+    name: "init.mas.windowd.rc",
+    system_ext_specific: true,
+    sub_dir: "init",
+    src: "init.mas.windowd.rc",
+}

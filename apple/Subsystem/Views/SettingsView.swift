@@ -3,6 +3,7 @@
 // Licensed under the GNU General Public License v3 or later.
 
 import AppKit
+import AVFoundation
 import GameController
 import SwiftUI
 import UniformTypeIdentifiers
@@ -92,6 +93,7 @@ struct SettingsRootView: View {
 struct SystemSettingsView: View {
     @EnvironmentObject private var subsystem: Subsystem
     @EnvironmentObject private var settings: SubsystemSettings
+    @ObservedObject private var cameraCatalog = CameraDeviceCatalog.shared
 
     var body: some View {
         Form {
@@ -142,6 +144,48 @@ struct SystemSettingsView: View {
             Section {
                 Toggle("Show Android notifications on the Mac", isOn: $settings.notifications)
                 Toggle("Let Android apps use the microphone", isOn: $settings.microphone)
+                Toggle("Let Android apps use the camera", isOn: $settings.camera)
+                    .onChange(of: settings.camera) { _, enabled in
+                        if enabled {
+                            cameraCatalog.requestAccessIfNeeded { _ in
+                                CameraBridge.shared.updateConfiguration(enabled: settings.camera,
+                                                                        deviceID: settings.cameraDeviceID)
+                            }
+                        } else {
+                            CameraBridge.shared.updateConfiguration(enabled: false,
+                                                                    deviceID: settings.cameraDeviceID)
+                        }
+                    }
+                if settings.camera {
+                    Picker("Camera", selection: $settings.cameraDeviceID) {
+                        Text("Automatic").tag("")
+                        ForEach(cameraCatalog.devices) { device in
+                            Text(device.isExternal ? "\(device.name) (External)" : device.name)
+                                .tag(device.id)
+                        }
+                    }
+                    .onAppear { cameraCatalog.refresh() }
+                    .onChange(of: settings.cameraDeviceID) { _, newID in
+                        CameraBridge.shared.updateConfiguration(enabled: settings.camera, deviceID: newID)
+                    }
+                    if cameraCatalog.authorizationStatus == .denied || cameraCatalog.authorizationStatus == .restricted {
+                        HStack {
+                            Text("Camera permission is blocked in macOS Privacy & Security.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Open Camera Settings…") {
+                                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            }
+                        }
+                    } else if cameraCatalog.devices.isEmpty {
+                        Text("No Mac cameras detected. Connect a USB camera or check camera permissions.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             } header: {
                 Text("Integration")
             }
@@ -598,6 +642,13 @@ struct AdvancedSettingsView: View {
                 Text("For troubleshooting: shows Android's home screen in a separate window. Takes effect when Android restarts.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                Toggle("Hardware 3D graphics (Metal via Venus)", isOn: $settings.hardwareGPU)
+                    .disabled(!VirtualMachine.hasHardwareGPU)
+                Text(VirtualMachine.hasHardwareGPU
+                     ? "Uses Apple Silicon Metal via virtio-gpu Venus for hardware-accelerated Vulkan and OpenGL ES in Android. Turn off to fall back to CPU SwiftShader rendering. Takes effect when Android restarts."
+                     : "Unavailable in this QEMU build (requires bundled virtio-gpu-gl QEMU).")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
             } header: {
                 Text("Developer")
             }
@@ -614,7 +665,17 @@ struct AdvancedSettingsView: View {
                     .frame(maxWidth: 260)
                 }
                 Toggle("Show Android's on-screen keyboard", isOn: $settings.showSoftKeyboard)
-                Text("Both apply to app windows opened from now on.")
+                Picker("Display transport", selection: $settings.displayTransport) {
+                    Text("Automatic (Raw SHM if available)").tag("auto")
+                    Text("Raw SHM (lossless Metal)").tag("shm")
+                    Text("scrcpy (H.264 / HEVC)").tag("scrcpy")
+                }
+                Picker("Streaming codec", selection: $settings.scrcpyVideoCodec) {
+                    Text("Automatic (HEVC if available)").tag("auto")
+                    Text("H.264").tag("h264")
+                    Text("HEVC (H.265)").tag("h265")
+                }
+                Text("Applies to app windows opened from now on.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } header: {

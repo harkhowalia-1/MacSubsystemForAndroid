@@ -1,0 +1,14 @@
+# Mac Android Subsystem - Persistent raw-SHM virtual display, input, clipboard,
+# and UHID gamepad daemon (`mas-windowd`). Starts once Android has booted so
+# Mac app windows open instantaneously without per-window app_process cold starts.
+
+service mas.windowd /system/bin/sh -c "exec /system/bin/app_process64 -Djava.class.path=/system_ext/framework/mas_windowd.jar /system_ext/bin --nice-name=mas-windowd com.mas.windowd.MasWindowDaemon"
+    class late_start
+    user shell
+    group shell uhid graphics input log system
+    seclabel u:r:shell:s0
+    setenv LD_LIBRARY_PATH /system_ext/lib64:/system/lib64
+    disabled
+
+on property:sys.boot_completed=1
+    start mas.windowd

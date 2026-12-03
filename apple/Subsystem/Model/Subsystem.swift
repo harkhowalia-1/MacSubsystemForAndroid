@@ -78,12 +78,14 @@ final class Subsystem: ObservableObject {
         var cpuCount: Int
         var microphone: Bool
         var showAndroidScreen: Bool
+        var hardwareGPU: Bool
 
         @MainActor init(_ settings: SubsystemSettings) {
             memoryMB = settings.memoryMB
             cpuCount = settings.cpuCount
             microphone = settings.microphone
             showAndroidScreen = settings.showAndroidScreen
+            hardwareGPU = settings.hardwareGPU
         }
     }
 
@@ -101,6 +103,7 @@ final class Subsystem: ObservableObject {
         if now.cpuCount != launched.cpuCount { changes.append("processor cores") }
         if now.microphone != launched.microphone { changes.append("microphone") }
         if now.showAndroidScreen != launched.showAndroidScreen { changes.append("Android screen window") }
+        if now.hardwareGPU != launched.hardwareGPU { changes.append("hardware 3D graphics") }
         return changes
     }
 
@@ -128,6 +131,7 @@ final class Subsystem: ObservableObject {
         }
         PerformanceManager.shared.onChange = { level in
             Subsystem.shared.performanceLevel = level
+            VideoToolboxBridge.shared.applyPerformanceLevel(level)
             Subsystem.shared.publishStatus()
         }
     }
@@ -210,7 +214,8 @@ final class Subsystem: ObservableObject {
                 cpuCount: settings.cpuCount,
                 adbPort: AppConfig.adbPort,
                 showDisplay: settings.showAndroidScreen || displayForApproval,
-                microphone: settings.microphone)
+                microphone: settings.microphone,
+                hardwareGPU: settings.hardwareGPU)
         } catch {
             setState(.failed(error.localizedDescription))
             return
@@ -224,9 +229,44 @@ final class Subsystem: ObservableObject {
                 Subsystem.shared.vmExited(vm, code: code)
             }
         }
+        if VirtualMachine.hasSharedMemory, VideoToolboxBridge.shared.sharedMemoryPool == nil {
+            do {
+                VideoToolboxBridge.shared.sharedMemoryPool = try VTSharedMemoryPool()
+            } catch {
+                NSLog("VTSharedMemoryPool unavailable (falling back to virtio-serial inline frames): %@", error.localizedDescription)
+            }
+        }
+        if VirtualMachine.hasNvdimm, MASDisplayBridge.shared.sharedMemoryPool == nil {
+            do {
+                MASDisplayBridge.shared.sharedMemoryPool = try MASDisplayShmPool(url: MASDisplayShmPool.fileURL)
+            } catch {
+                NSLog("MASDisplayShmPool unavailable (display will fall back to inline/scrcpy): %@", error.localizedDescription)
+            }
+        }
+
+        do {
+            try VideoToolboxBridge.shared.start()
+        } catch {
+            NSLog("VideoToolboxBridge failed to start (guest will fall back to software codecs): %@", error.localizedDescription)
+        }
+        do {
+            try MASDisplayBridge.shared.start()
+        } catch {
+            NSLog("MASDisplayBridge failed to start (windows will fall back to scrcpy): %@", error.localizedDescription)
+        }
+        CameraBridge.shared.updateConfiguration(enabled: settings.camera, deviceID: settings.cameraDeviceID)
+        do {
+            try CameraBridge.shared.start()
+        } catch {
+            NSLog("CameraBridge failed to start: %@", error.localizedDescription)
+        }
+
         do {
             try vm.launch()
         } catch {
+            VideoToolboxBridge.shared.stop()
+            MASDisplayBridge.shared.stop()
+            CameraBridge.shared.stop()
             setState(.failed(error.localizedDescription))
             return
         }
@@ -422,6 +462,13 @@ final class Subsystem: ObservableObject {
         launchedWith = nil
         adb?.close()
         adb = nil
+        VideoToolboxBridge.shared.stop()
+        VideoToolboxBridge.shared.sharedMemoryPool?.close(unlinkFile: true)
+        VideoToolboxBridge.shared.sharedMemoryPool = nil
+        MASDisplayBridge.shared.stop()
+        MASDisplayBridge.shared.sharedMemoryPool?.close(unlinkFile: true)
+        MASDisplayBridge.shared.sharedMemoryPool = nil
+        CameraBridge.shared.stop()
         stopTimers()
         if stopRequested || state == .stopping {
             setState(image == nil ? .notInstalled : .off)

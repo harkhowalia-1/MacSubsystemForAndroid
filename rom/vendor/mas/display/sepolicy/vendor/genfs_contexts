@@ -1,0 +1,5 @@
+# QEMU virt (Device Tree / acpi=off for NVDIMM DAX) virtio-gpu pinned at PCI slot 0x0c.
+# Mesa (libEGL_mesa + vulkan.virtio) calls libdrm drmGetDevices2(), which reads uevent/vendor/device
+# under the PCI sysfs node; labeling it sysfs_gpu grants read access to SurfaceFlinger and all apps
+# under Enforcing SELinux.
+genfscon sysfs /devices/platform/4010000000.pcie/pci0000:00/0000:00:0c.0 u:object_r:sysfs_gpu:s0

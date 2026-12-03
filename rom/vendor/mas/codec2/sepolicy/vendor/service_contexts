@@ -1,0 +1,5 @@
+# Mac Android Subsystem - AIDL Codec2 HAL service context.
+# Maps our IComponentStore/mas instance to hal_codec2_service so
+# vendor_mas_media_c2 can register it and framework media services
+# (mediacodeclist_generator, mediaserver, apps) can bind to it.
+android.hardware.media.c2.IComponentStore/mas            u:object_r:hal_codec2_service:s0
